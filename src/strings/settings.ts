@@ -156,7 +156,6 @@ export const settings = {
       timezone: "Selecciona zona",
     },
     help: {
-      logo: "PNG, JPG o WEBP, máx 2MB.",
       taxOptional: "Todos los campos fiscales son opcionales. Llénalos si emites comprobantes formales.",
       // 4 → «4 segundos»; 4.5 → «4.5 segundos». Nunca «4.0».
       kioskFeedbackTtl: (s: number) =>
@@ -198,8 +197,6 @@ export const settings = {
       nameRequired: "Nombre obligatorio.",
       rfcInvalid: "El RFC no tiene formato válido.",
       colorInvalid: "El color debe ser hex (#RRGGBB).",
-      logoTooBig: "El logo debe pesar menos de 2MB.",
-      logoBadType: "Formato no válido. Usa PNG, JPG o WEBP.",
       whatsappTaken:
         "Ese WhatsApp ya está registrado en otro gimnasio. Usa un número distinto para este gym.",
     },

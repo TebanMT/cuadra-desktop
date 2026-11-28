@@ -1,6 +1,7 @@
 import { assertCanWrite } from "@/lib/writeAccess";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api";
+import { resetReceiptLogoMemo } from "@/hooks/useReceiptPrint";
 import { useAuthStore } from "@/stores/useAuthStore";
 
 export interface GymProfile {
@@ -109,16 +110,39 @@ export function useUpdatePaymentMethods() {
   });
 }
 
+// Logo del gym (ticket formal y dashboard). El sidecar reenvía la subida al
+// cloud, que lo publica y devuelve la URL; el resto de las computadoras lo
+// reciben por sync. Subir o quitar requiere internet; imprimirlo, no.
+function useLogoChanged() {
+  const qc = useQueryClient();
+  return () => {
+    resetReceiptLogoMemo();
+    qc.invalidateQueries({ queryKey: ["gym"] });
+    qc.invalidateQueries({ queryKey: ["receipts", "logo"] });
+  };
+}
+
 export function useUploadGymLogo() {
+  const onChanged = useLogoChanged();
   return useMutation({
-    mutationFn: async (file: File) => {
+    mutationFn: (file: File) => {
       assertCanWrite();
       const fd = new FormData();
       fd.append("file", file);
-      const res = await fetch("/api/v1/gyms/me/logo", { method: "POST", body: fd });
-      if (!res.ok) throw new Error("upload_failed");
-      return (await res.json()) as { logo_url: string };
+      return api.postFormData<{ logo_url: string }>("/api/v1/gyms/me/logo", fd);
     },
+    onSuccess: onChanged,
+  });
+}
+
+export function useRemoveGymLogo() {
+  const onChanged = useLogoChanged();
+  return useMutation({
+    mutationFn: () => {
+      assertCanWrite();
+      return api.delete<{ logo_url: null }>("/api/v1/gyms/me/logo");
+    },
+    onSuccess: onChanged,
   });
 }
 

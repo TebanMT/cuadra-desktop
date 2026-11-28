@@ -9,12 +9,14 @@ import {
   History,
   Info,
   MessageSquare,
+  Printer,
   User,
   Users,
 } from "lucide-react";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { canAccessPlusFeatures } from "@/hooks/useSubscription";
 import { settings as t } from "@/strings/settings";
+import { printing } from "@/strings/printing";
 
 interface Section {
   to: string;
@@ -86,6 +88,13 @@ const SECTIONS: Section[] = [
     // gateamos adentro de la página, no acá. NO marcar plusOnly.
   },
   {
+    // Por computadora (localStorage), no del gym: abierta a operador.
+    to: "/settings/impresion",
+    icon: Printer,
+    title: printing.settings.sectionTitle,
+    body: printing.settings.sectionBody,
+  },
+  {
     to: "/settings/alerts",
     icon: Bell,
     title: t.index.sections.alerts.title,
@@ -144,7 +153,7 @@ export default function SettingsIndex() {
 
       <div className="space-y-7">
         {[
-          { title: t.index.groups.operation, routes: ["/settings/gym", "/settings/mensajes", "/settings/alerts"] },
+          { title: t.index.groups.operation, routes: ["/settings/gym", "/settings/mensajes", "/settings/alerts", "/settings/impresion"] },
           { title: t.index.groups.account, routes: ["/profile", "/settings/operators", "/settings/subscription", "/admin/audit-log"] },
           { title: t.index.groups.help, routes: ["/help", "/settings/about"] },
         ].map(group => {

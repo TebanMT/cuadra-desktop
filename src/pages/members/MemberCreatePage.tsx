@@ -3,7 +3,7 @@ import { useCanWrite, READ_ONLY_MESSAGE } from "@/lib/writeAccess";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
-import { ArrowLeft, Fingerprint, Check, Loader2, AlertCircle, AlertTriangle, CircleCheck, KeyRound, Copy } from "lucide-react";
+import { ArrowLeft, Fingerprint, Check, Loader2, AlertCircle, AlertTriangle, CircleCheck, KeyRound, Copy, Printer } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { PageHeader, SectionCard } from "@/components/shared/PagePrimitives";
@@ -15,6 +15,8 @@ import { fmtDate } from "@/lib/dates";
 import { cn } from "@/lib/utils";
 import { members as t } from "@/strings/members";
 import { checkin as ct } from "@/strings/checkin";
+import { autoPrintMembershipReceipt, usePrintReceipt, type MembershipReceiptNotice } from "@/hooks/useReceiptPrint";
+import { printing as pt } from "@/strings/printing";
 
 interface DuplicateInfo {
   existing_member_id?: string;
@@ -50,7 +52,12 @@ export default function MemberCreatePage() {
     name: string;
     number?: number;
     dispatch?: Dispatch;
+    paymentId?: string;
+    paymentFolio?: string;
+    paymentTotal?: number;
+    expiry?: string;
   } | null>(null);
+  const ticketPrinter = usePrintReceipt();
 
   function buildPayload(p: MemberFormSubmitPayload, allowDup: boolean): CreateMemberInput {
     const v = p.values;
@@ -108,8 +115,19 @@ export default function MemberCreatePage() {
       const baseMsg = t.form.success.created(name, fmtDate(res.expiry_date));
       const numberSent = res.dispatch?.dispatched && res.member_number && res.dispatch.recipient_phone;
       toast.success(numberSent ? `${baseMsg} ${t.memberNumber.sentToWhatsApp(res.dispatch!.recipient_phone!)}` : baseMsg);
-      setNewMember({ id: res.member_id, name, number: res.member_number, dispatch: res.dispatch });
+      setNewMember({
+        id: res.member_id,
+        name,
+        number: res.member_number,
+        dispatch: res.dispatch,
+        paymentId: res.payment_id,
+        paymentFolio: res.payment_folio,
+        paymentTotal: res.payment_total,
+        expiry: res.expiry_date,
+      });
       setStage("fingerprint");
+      // Inscripción con cobro: ticket en papel si esta PC lo tiene activado.
+      autoPrintMembershipReceipt(res.payment_id);
     } catch (e) {
       if (e instanceof ApiError && e.status === 422) {
         const data = e.details as Record<string, unknown> | null;
@@ -163,6 +181,15 @@ export default function MemberCreatePage() {
         }
       />
 
+      {stage === "fingerprint" && newMember?.paymentId && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-success/30 bg-success-soft p-4 text-success-text">
+          <p><strong>Cobro de inscripción registrado</strong>{newMember.paymentFolio ? <><br />Comprobante {newMember.paymentFolio}</> : null}</p>
+          <Button variant="outline" onClick={() => void ticketPrinter.print(newMember.paymentId!)} disabled={ticketPrinter.isPrinting}>
+            {ticketPrinter.isPrinting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Printer className="h-4 w-4" />}
+            {pt.printTicket}
+          </Button>
+        </div>
+      )}
       <SectionCard>
         <div className="p-6">
           {stage === "fingerprint" && newMember ? (
@@ -171,7 +198,7 @@ export default function MemberCreatePage() {
               memberName={newMember.name}
               number={newMember.number}
               dispatch={newMember.dispatch}
-              onDone={() => navigate(`/members/${newMember.id}`)}
+              onDone={() => navigate(`/members/${newMember.id}`, enrollmentReceiptState(newMember))}
             />
           ) : duplicate ? (
             <div className="space-y-4">
@@ -216,6 +243,20 @@ export default function MemberCreatePage() {
       </SectionCard>
     </PageContainer>
   );
+}
+
+// Al salir del paso de huella el perfil conserva el aviso «Cobro registrado»
+// con Imprimir ticket / Ver comprobante. Con lector conectado la captura
+// termina sola y navega, así que el aviso de esta pantalla casi no se veía.
+function enrollmentReceiptState(m: { paymentId?: string; paymentFolio?: string; paymentTotal?: number; expiry?: string }) {
+  if (!m.paymentId) return undefined;
+  const paymentReceipt: MembershipReceiptNotice = {
+    payment_id: m.paymentId,
+    folio: m.paymentFolio ?? "",
+    paid: m.paymentTotal,
+    new_expiry: m.expiry,
+  };
+  return { state: { paymentReceipt } };
 }
 
 // FingerprintStage — captura inline de huella tras inscribir un socio.
