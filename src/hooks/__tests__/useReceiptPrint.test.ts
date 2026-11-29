@@ -66,11 +66,12 @@ describe("impresión de comprobantes", () => {
     expect(printPdf).toHaveBeenCalled();
   });
 
-  it("auto-impresión: viene activada; si esta PC la apaga, no imprime", () => {
-    expect(readPrintPrefs().autoPrintMembership).toBe(true);
-    writePrintPrefs({ autoPrintMembership: false });
+  it("auto-impresión: viene apagada; no imprime hasta que esta PC la enciende", () => {
+    expect(readPrintPrefs().autoPrintMembership).toBe(false);
     expect(autoPrintMembershipReceipt("pay-1")).toBe(false);
     expect(api.get).not.toHaveBeenCalled();
+    writePrintPrefs({ autoPrintMembership: true });
+    expect(autoPrintMembershipReceipt("pay-2")).toBe(true);
   });
 
   it("auto-impresión: una sola vez por cobro", async () => {

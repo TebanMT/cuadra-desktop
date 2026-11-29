@@ -16,13 +16,14 @@ export interface PrintPrefs {
 
 export const PAPER_FORMATS: readonly PaperFormat[] = ["80mm", "58mm", "letter"];
 
-// La auto-impresión viene ACTIVADA: el comprobante formal de inscripción y
-// renovación es el caso principal del ticket, y esperar a que el operador
-// descubra el ajuste dejaba al socio sin papel (feedback 28-nov-2026). Quien
-// no tenga impresora en esa PC lo apaga en Ajustes → Impresión.
+// La auto-impresión viene APAGADA: muchas recepciones no tienen impresora y,
+// encendida de fábrica, cada inscripción o renovación les abriría un diálogo
+// de impresión que no pidieron (decisión 28-nov-2026, antes de 1.2.10). La PC
+// que sí tiene impresora la enciende en Ajustes → Impresión; el botón
+// «Imprimir ticket» del aviso «Cobro registrado» sale siempre.
 export const DEFAULT_PRINT_PREFS: PrintPrefs = {
   format: "80mm",
-  autoPrintMembership: true,
+  autoPrintMembership: false,
 };
 
 const KEY = "tinta.print.prefs.v1";

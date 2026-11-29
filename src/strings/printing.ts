@@ -22,7 +22,7 @@ export const printing = {
     } satisfies Record<PaperFormat, { label: string; hint: string }>,
     autoLabel: "Imprimir el ticket al cobrar inscripción o renovación",
     autoHint:
-      "En cuanto se registra el cobro se abre el diálogo de impresión con el ticket listo. Ahí eliges la impresora; Windows la recuerda para la próxima vez. Si esta computadora no tiene impresora, apágalo.",
+      "Viene apagado. Si esta computadora tiene impresora, enciéndelo: en cuanto se registra el cobro se abre el diálogo de impresión con el ticket listo. Ahí eliges la impresora; Windows la recuerda para la próxima vez.",
     testTitle: "Prueba de impresión",
     testBody: "Imprime un ticket de ejemplo para revisar que el papel y la impresora queden bien.",
     testButton: "Imprimir ticket de prueba",

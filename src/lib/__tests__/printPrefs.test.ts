@@ -9,7 +9,7 @@ describe("printPrefs", () => {
 
   it("por defecto: rollo de 80 mm y sin auto-impresión", () => {
     expect(readPrintPrefs()).toEqual(DEFAULT_PRINT_PREFS);
-    expect(DEFAULT_PRINT_PREFS).toEqual({ format: "80mm", autoPrintMembership: true });
+    expect(DEFAULT_PRINT_PREFS).toEqual({ format: "80mm", autoPrintMembership: false });
   });
 
   it("guarda en esta computadora y sobrevive al reinicio del programa", () => {
