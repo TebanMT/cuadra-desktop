@@ -1,24 +1,32 @@
 // useUpdater — estado compartido de la actualización del programa (ADR-005
-// §2.7, rehecho 28-nov-2026).
+// §2.7, rehecho 28-nov-2026 y endurecido tras la auditoría).
 //
 // Comportamiento:
-//   1. UpdaterShell arranca el ciclo una vez (startUpdaterLoop): busca al
-//      arrancar y cada 6 h, mandando el gym para que el cloud ofrezca
-//      primero las versiones nuevas a los gyms piloto.
-//   2. Si hay versión nueva, la descarga en segundo plano junto con el
-//      instalador de la versión actual (para poder regresar). Si falla la
-//      red, reintenta cada 30 min.
-//   3. Cuando todo está listo (`ready`), UpdaterShell muestra un aviso con
-//      «Actualizar ahora». Nunca se instala solo: Windows pide permiso en
-//      cada actualización y alguien tiene que darle «Sí».
+//   1. UpdaterShell arranca el ciclo una vez (startUpdaterLoop), SÓLO en la
+//      ventana principal: el kiosko y la flotante los ven los socios. Si hay
+//      una versión recién instalada a prueba, espera a que se confirme antes
+//      de buscar otra. Busca al arrancar y cada 6 h, mandando el gym para que
+//      el cloud ofrezca primero las versiones nuevas a los gyms piloto.
+//   2. Si hay versión nueva, Rust baja en segundo plano su instalador y el de
+//      la versión actual (para poder regresar). Si falla la red, reintenta
+//      cada 30 min.
+//   3. Cuando los dos están listos (`ready`), UpdaterShell muestra el aviso
+//      con «Actualizar ahora». Nunca se instala solo: Windows pide permiso en
+//      cada actualización y alguien tiene que darle «Sí». Justo antes de
+//      instalar se vuelve a preguntar al cloud (una versión detenida ya no
+//      se instala).
 //   4. Ajustes → Sobre Tinta lee el mismo estado (no arranca otro ciclo).
-//
-// El modal bloqueante «Tu versión ya no es compatible» vive en UpdaterShell
-// y reacciona a useSyncStatus (schema_upgrade_required), no a este hook.
 
 import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
-import { applyUpdate, checkForUpdate, prepareUpdate, type UpdateInfo } from "@/lib/updater";
+import {
+  applyUpdate,
+  checkForUpdate,
+  guardState,
+  isMainWindow,
+  prepareUpdate,
+  type UpdateInfo,
+} from "@/lib/updater";
 import { getAppVersion } from "@/lib/tauri-bridge";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { updater as t } from "@/strings/updater";
@@ -26,6 +34,7 @@ import { updater as t } from "@/strings/updater";
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 h
 const RETRY_PREPARE_MS = 30 * 60 * 1000; // 30 min
 const SNOOZE_MS = 4 * 60 * 60 * 1000; // «Más tarde» = 4 h
+const GUARD_POLL_MS = 60 * 1000; // versión a prueba: volver a ver en 1 min
 
 export interface UpdaterState {
   currentVersion: string;
@@ -33,10 +42,12 @@ export interface UpdaterState {
   /** Versión nueva ofrecida por el cloud (null = al día). */
   available: UpdateInfo | null;
   checking: boolean;
-  /** Descargando la nueva / guardando el instalador de la actual. */
+  /** Bajando el instalador de la nueva / el de la actual. */
   preparing: boolean;
-  /** Todo listo: instalar es un clic. */
+  /** Los dos instaladores listos: instalar es un clic. */
   ready: boolean;
+  /** El de la nueva está listo (basta para instalar forzado). */
+  newReady: boolean;
   installing: boolean;
   /** «Más tarde»: el aviso no se muestra hasta esta hora (ms). */
   snoozedUntil: number;
@@ -49,6 +60,7 @@ const INITIAL: UpdaterState = {
   checking: false,
   preparing: false,
   ready: false,
+  newReady: false,
   installing: false,
   snoozedUntil: 0,
 };
@@ -84,16 +96,18 @@ function scheduleRetry() {
   }, RETRY_PREPARE_MS);
 }
 
+// Deja listos los instaladores. true = los dos.
 function prepare(): Promise<boolean> {
   if (state.ready) return Promise.resolve(true);
   if (preparing) return preparing;
   setState({ preparing: true });
   preparing = (async () => {
     try {
-      const ok = await prepareUpdate(state.currentVersion);
-      setState({ ready: ok, preparing: false });
-      if (!ok) scheduleRetry();
-      return ok;
+      const files = await prepareUpdate(state.currentVersion);
+      const ready = files.current && files.new;
+      setState({ ready, newReady: files.new, preparing: false });
+      if (!ready) scheduleRetry();
+      return ready;
     } catch {
       setState({ preparing: false });
       scheduleRetry();
@@ -112,13 +126,14 @@ async function runCheck(): Promise<boolean> {
     const current = await getAppVersion();
     const result = await checkForUpdate(current, currentGymId());
     const info = result.available && result.info ? result.info : null;
-    const sameVersion = info?.version === state.available?.version;
+    const sameVersion = !!info && info.version === state.available?.version;
     setState({
       currentVersion: current,
       lastCheck: new Date(),
       available: info,
       checking: false,
       ready: sameVersion ? state.ready : false,
+      newReady: sameVersion ? state.newReady : false,
     });
     if (info) void prepare();
     return !!info;
@@ -132,17 +147,34 @@ let loopStarted = false;
 
 /** Arranca el ciclo de búsqueda. Llamar una vez (UpdaterShell). */
 export function startUpdaterLoop(): () => void {
-  if (loopStarted) return () => undefined;
+  if (loopStarted || !isMainWindow()) return () => undefined;
   loopStarted = true;
-  void runCheck().catch(() => undefined);
-  const id = setInterval(() => void runCheck().catch(() => undefined), CHECK_INTERVAL_MS);
+  let stopped = false;
+  let interval: ReturnType<typeof setInterval> | null = null;
+  let guardTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const begin = async () => {
+    // Una versión recién instalada a prueba (o regresando) no debe bajar
+    // otra: podría pisar lo que hace falta para la vuelta atrás.
+    if ((await guardState()) !== "normal") {
+      if (!stopped) guardTimer = setTimeout(() => void begin(), GUARD_POLL_MS);
+      return;
+    }
+    if (stopped) return;
+    void runCheck().catch(() => undefined);
+    interval = setInterval(() => void runCheck().catch(() => undefined), CHECK_INTERVAL_MS);
+  };
+  void begin();
+
   return () => {
-    clearInterval(id);
+    stopped = true;
+    if (interval) clearInterval(interval);
+    if (guardTimer) clearTimeout(guardTimer);
     loopStarted = false;
   };
 }
 
-/** «Buscar actualizaciones» manual (Ajustes → Sobre Tinta). */
+/** «Buscar actualizaciones» manual (Ajustes → Sobre Tinta, aviso de versión). */
 export async function triggerCheck(): Promise<boolean> {
   try {
     const available = await runCheck();
@@ -154,24 +186,52 @@ export async function triggerCheck(): Promise<boolean> {
   }
 }
 
-/** Instala la versión nueva (la prepara antes si hiciera falta). */
-export async function installNow(): Promise<boolean> {
+/**
+ * Instala la versión nueva. `force` sólo desde el aviso de versión
+ * incompatible: instala aunque falte el instalador de la versión actual.
+ */
+export async function installNow(opts: { force?: boolean } = {}): Promise<boolean> {
   if (state.installing || !state.available) return false;
+  const force = !!opts.force;
   setState({ installing: true });
-  const ready = state.ready || (await prepare());
-  if (!ready) {
+
+  // Volver a preguntar: una versión que se detuvo después de bajarla ya no
+  // se instala. Sin red se sigue con lo ya verificado en disco.
+  const offeredVersion = state.available.version;
+  const stillOffered = await runCheck().catch(() => null);
+  if (stillOffered === false) {
+    setState({ installing: false });
+    toast.info(t.errors.withdrawn, { id: "updater-install" });
+    return false;
+  }
+  if (stillOffered && state.available?.version !== offeredVersion) {
+    // Llegó otra versión: el aviso vuelve a salir cuando esté lista.
+    setState({ installing: false });
+    toast.info(t.errors.changed, { id: "updater-install" });
+    return false;
+  }
+
+  const canInstall = () => state.ready || (force && state.newReady);
+  if (!canInstall()) await prepare();
+  if (!canInstall()) {
     setState({ installing: false });
     toast.error(t.errors.notReady, { id: "updater-install" });
     return false;
   }
-  const res = await applyUpdate(state.currentVersion);
-  if (!res.ok) {
-    setState({ installing: false, ready: res.reason === "not-ready" ? false : state.ready });
-    toast.error(res.restarting ? t.errors.install : t.errors.notReady, { id: "updater-install" });
-    if (res.reason === "not-ready") void prepare();
-    return false;
+
+  const res = await applyUpdate(state.currentVersion, { force });
+  if (res.ok) return true;
+  setState({ installing: false });
+  if (res.reason === "permission-denied") {
+    toast.warning(t.errors.permission, { id: "updater-install" });
+  } else if (res.reason === "not-ready") {
+    setState({ ready: false, newReady: false });
+    toast.error(t.errors.notReady, { id: "updater-install" });
+    void prepare();
+  } else {
+    toast.error(t.errors.install, { id: "updater-install" });
   }
-  return true;
+  return false;
 }
 
 /** «Más tarde»: oculta el aviso unas horas. */

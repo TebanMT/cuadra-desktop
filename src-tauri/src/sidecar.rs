@@ -195,6 +195,19 @@ impl SidecarManager {
         let _ = app.emit("sidecar_failed", ());
     }
 
+    /// Vuelve a levantar el sidecar después de `shutdown` (la actualización
+    /// no se instaló, o se sigue con la versión nueva tras no poder regresar).
+    /// Corre el ciclo de vida completo; llamarlo desde una tarea propia.
+    pub async fn resume(&self, app: AppHandle) {
+        {
+            let mut inner = self.inner.lock().await;
+            inner.shutting_down = false;
+            inner.failed = false;
+            inner.restart_history.clear();
+        }
+        self.start(app).await;
+    }
+
     pub async fn shutdown(&self) {
         let child = {
             let mut inner = self.inner.lock().await;
@@ -252,6 +265,22 @@ fn kill_stale_sidecars() {
             Ok(_) => {}
             Err(e) => log::warn!("could not run pkill for stale sidecars: {e}"),
         }
+    }
+}
+
+// Antes de copiar/cambiar la base o lanzar un instalador: ningún proceso de
+// Tinta puede tener abierta tinta.db (un sidecar huérfano o el motor de
+// huellas que lanza). En Windows un archivo abierto no se puede renombrar.
+pub fn kill_for_update() {
+    kill_stale_sidecars();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", "tinta-bio.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
     }
 }
 

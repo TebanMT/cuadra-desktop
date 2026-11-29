@@ -1,5 +1,7 @@
 use crate::boot_guard;
 use crate::secure_storage;
+use crate::sidecar;
+use crate::update_guard;
 use crate::AppState;
 use tauri::{AppHandle, Manager, State};
 
@@ -244,40 +246,43 @@ fn cloud_base(app: &AppHandle) -> Result<String, String> {
     Ok(endpoint[..idx].to_string())
 }
 
-// Baja el instalador de la versión INSTALADA (la que queda si la nueva no
-// arranca) desde el manifest de esa versión en el cloud, verificando la
-// firma ed25519 con el mismo pubkey del updater, y lo guarda en backups/.
-// El FE lo pide en segundo plano en cuanto detecta una versión nueva; el
-// botón «Actualizar ahora» no aparece hasta que esto termina. Fuera de
-// Windows no hay instalador que guardar (dev en macOS): devuelve true.
-#[tauri::command]
-pub async fn prefetch_rollback_installer(app: AppHandle, current_version: String) -> Result<bool, String> {
-    if !cfg!(target_os = "windows") {
-        return Ok(true);
-    }
+// Una descarga de instaladores a la vez: si dos llamadas coinciden (otra
+// ventana, un reintento), la segunda espera y encuentra el archivo listo.
+static INSTALLER_DOWNLOADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// Baja el instalador de `version` desde su manifest en el cloud
+// (GET /releases/version/windows/<v>), verificando la firma ed25519 con el
+// mismo pubkey del updater, y lo guarda en backups/ con su sha256.
+// Ok(false) = el cloud no tiene esa versión.
+async fn ensure_installer(app: &AppHandle, version: &str, keep: &[String]) -> Result<bool, String> {
     use tauri_plugin_updater::UpdaterExt;
     let dir = boot_guard::app_dir().map_err(|e| e.to_string())?;
-    if boot_guard::has_installer_backup(&dir, &current_version) {
+    let (d, v) = (dir.clone(), version.to_string());
+    if blocking(move || boot_guard::has_installer(&d, &v)).await? {
         return Ok(true);
     }
-    let url = format!(
-        "{}/api/v1/releases/version/windows/{}",
-        cloud_base(&app)?,
-        current_version
-    );
+    let url = format!("{}/api/v1/releases/version/windows/{}", cloud_base(app)?, version);
     let url = url.parse().map_err(|e| format!("url inválida {url}: {e}"))?;
     let updater = app
         .updater_builder()
         .endpoints(vec![url])
         .map_err(|e| e.to_string())?
-        // El manifest es de la MISMA versión instalada: aceptarlo aunque no
-        // sea "más nueva". Sólo se usa para bajar y verificar el archivo.
+        // El manifest es de una versión exacta: aceptarlo aunque no sea "más
+        // nueva" que la instalada. Sólo se usa para bajar y verificar.
         .version_comparator(|_, _| true)
-        .timeout(std::time::Duration::from_secs(300))
+        // Tope de toda la descarga (~40 MB): una conexión atorada no deja
+        // «Preparando…» colgado para siempre; el FE reintenta después.
+        .timeout(std::time::Duration::from_secs(30 * 60))
         .build()
         .map_err(|e| e.to_string())?;
     let Some(release) = updater.check().await.map_err(|e| e.to_string())? else {
-        log::warn!("update: el cloud no tiene el instalador de {current_version}");
+        log::warn!("update: el cloud no tiene el instalador de {version}");
         return Ok(false);
     };
     // download() verifica la firma contra el pubkey embebido antes de
@@ -286,42 +291,127 @@ pub async fn prefetch_rollback_installer(app: AppHandle, current_version: String
         .download(|_, _| {}, || {})
         .await
         .map_err(|e| e.to_string())?;
-    let path = boot_guard::store_installer_backup(&dir, &current_version, &bytes)
-        .map_err(|e| e.to_string())?;
-    log::info!("update: instalador de respaldo guardado en {}", path.display());
+    let (v, keep) = (version.to_string(), keep.to_vec());
+    let path = blocking(move || {
+        let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+        boot_guard::store_installer(&dir, &v, &bytes, &keep)
+    })
+    .await?
+    .map_err(|e| e.to_string())?;
+    log::info!("update: instalador de {version} guardado en {}", path.display());
     Ok(true)
 }
 
-// Último paso antes de que el FE llame install(): apaga el sidecar (la
-// copia de la base tiene que ser consistente y el instalador necesita
-// soltar tinta-sidecar.exe), copia la base y deja la versión nueva "a
-// prueba". En Windows exige el instalador de respaldo: sin él no hay a
-// dónde regresar, así que no se instala.
-#[tauri::command]
-pub async fn prepare_update(state: State<'_, AppState>, from: String, to: String) -> Result<(), String> {
-    let dir = boot_guard::app_dir().map_err(|e| e.to_string())?;
-    let require_installer = cfg!(target_os = "windows");
-    if require_installer && !boot_guard::has_installer_backup(&dir, &from) {
-        return Err(format!("no hay copia del instalador de la versión {from}"));
-    }
-    state.sidecar.shutdown().await;
-    boot_guard::prepare(&dir, &from, &to, require_installer)
-        .map(|p| {
-            log::info!(
-                "update: {} → {} preparada (copia de la base: {})",
-                p.from,
-                p.to,
-                p.db_backup
-            );
-        })
-        .map_err(|e| e.to_string())
+#[derive(serde::Serialize)]
+pub struct PreparedFiles {
+    /// Instalador de la versión instalada (a dónde se regresa).
+    pub current: bool,
+    /// Instalador de la versión nueva (el que se instala).
+    pub new: bool,
 }
 
-// install() falló antes de lanzar el instalador: no queda nada a prueba.
+// En segundo plano, en cuanto el FE ve una versión nueva: deja en backups/
+// el instalador verificado de la versión ACTUAL y el de la NUEVA. El aviso
+// «Actualizar ahora» no aparece hasta tener los dos. Fuera de Windows no hay
+// instaladores (dev en macOS): reporta ambos listos.
 #[tauri::command]
-pub fn cancel_prepared_update() {
-    if let Ok(dir) = boot_guard::app_dir() {
-        boot_guard::cancel_prepared(&dir);
+pub async fn prepare_update_files(
+    app: AppHandle,
+    current_version: String,
+    new_version: String,
+) -> Result<PreparedFiles, String> {
+    if !cfg!(target_os = "windows") {
+        return Ok(PreparedFiles { current: true, new: true });
+    }
+    let _one_at_a_time = INSTALLER_DOWNLOADS.lock().await;
+    let keep = vec![current_version.clone(), new_version.clone()];
+    let new = ensure_installer(&app, &new_version, &keep).await?;
+    let current = ensure_installer(&app, &current_version, &keep).await?;
+    Ok(PreparedFiles { current, new })
+}
+
+// «Actualizar» del operador. Apaga el sidecar (la copia de la base tiene que
+// ser consistente y el instalador necesita soltar tinta-sidecar.exe), copia
+// la base, deja la versión nueva «a prueba» y lanza el instalador revisando
+// que Windows lo haya arrancado (el plugin ignora ese resultado y cierra la
+// app aunque le den «No» al permiso).
+//   - Windows lo arrancó → la app se cierra para que se instale.
+//   - Le dieron «No» → se cancela, el sidecar vuelve y Tinta sigue abierta:
+//     Ok("permission-denied").
+// `allow_without_backup` sólo desde el aviso bloqueante de versión
+// incompatible: sin actualizar la PC no puede operar, así que se instala
+// aunque falte el instalador de la versión actual (la base sí se copia).
+#[tauri::command]
+pub async fn apply_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+    allow_without_backup: bool,
+) -> Result<String, String> {
+    if !cfg!(target_os = "windows") {
+        return Err("la actualización sólo se instala en Windows".into());
+    }
+    if state.guard.mode() != update_guard::Mode::Normal {
+        return Err("hay una actualización a prueba; intenta en unos minutos".into());
+    }
+    let dir = boot_guard::app_dir().map_err(|e| e.to_string())?;
+    let (d, f, t) = (dir.clone(), from.clone(), to.clone());
+    let (installer, has_backup) = blocking(move || {
+        (boot_guard::verified_installer(&d, &t), boot_guard::has_installer(&d, &f))
+    })
+    .await?;
+    let Some(installer) = installer else {
+        return Err(format!("no está descargada la versión {to}"));
+    };
+    let require_backup = !allow_without_backup;
+    if require_backup && !has_backup {
+        return Err(format!("no hay copia del instalador de la versión {from}"));
+    }
+
+    state.sidecar.shutdown().await;
+    sidecar::kill_for_update();
+    let resume = |app: AppHandle| {
+        let sm = app.state::<AppState>().sidecar.clone();
+        tauri::async_runtime::spawn(async move { sm.resume(app).await });
+    };
+    let (d, f, t) = (dir.clone(), from.clone(), to.clone());
+    match blocking(move || boot_guard::prepare(&d, &f, &t, require_backup)).await? {
+        Ok(p) => log::info!(
+            "update: {} → {} preparada (copia de la base: {}, respaldo: {})",
+            p.from,
+            p.to,
+            p.db_backup,
+            p.installer.is_some()
+        ),
+        Err(e) => {
+            resume(app);
+            return Err(e.to_string());
+        }
+    }
+    if boot_guard::launch_installer(&installer) {
+        log::info!("update: instalador de {to} lanzado; se cierra Tinta");
+        std::process::exit(0);
+    }
+    log::warn!("update: Windows no lanzó el instalador de {to} (¿permiso negado?)");
+    boot_guard::cancel_prepared(&dir);
+    resume(app);
+    Ok("permission-denied".into())
+}
+
+// Estado de la prueba de la versión nueva: el FE no busca ni descarga
+// actualizaciones mientras no sea "normal".
+#[tauri::command]
+pub fn update_guard_state(state: State<'_, AppState>) -> update_guard::Mode {
+    state.guard.mode()
+}
+
+// La pantalla principal cargó y el sidecar le respondió /health: parte de
+// lo que confirma una versión recién instalada.
+#[tauri::command]
+pub fn report_app_healthy(window: tauri::Window, state: State<'_, AppState>) {
+    if window.label() == "main" {
+        state.guard.report_healthy();
     }
 }
 

@@ -1,15 +1,18 @@
-// UpdaterShell — monta el auto-update loop + el modal bloqueante de
-// "schema upgrade required" en el árbol post-login. Vive dentro de
-// ProtectedRoute para que no corra antes de tener sidecar (el check
-// inicial necesita conectividad — si todo el ciclo arranca pre-login
-// y el sidecar está caído, el primer fetch falla y el hook se queda
-// en error state).
+// UpdaterShell — monta el ciclo de actualización + el aviso de "schema
+// upgrade required" en el árbol post-login. Vive dentro de ProtectedRoute
+// para que no corra antes de tener sidecar y sesión.
 //
-// Arranca el ciclo de búsqueda (startUpdaterLoop) una sola vez y pinta:
-//   - el aviso «Hay una versión nueva» cuando ya está descargada y guardado
-//     el instalador de la actual (instalar = un clic + el «Sí» de Windows);
+// SÓLO la ventana principal pinta algo de esto: el kiosko y la ventana
+// flotante también montan este shell (misma SPA), pero los ven los socios y
+// nadie ahí debe poder disparar una actualización.
+//
+// En la principal arranca el ciclo de búsqueda (startUpdaterLoop) una sola
+// vez y pinta:
+//   - el aviso «Hay una versión nueva» cuando ya están guardados los dos
+//     instaladores (instalar = un clic + el «Sí» de Windows);
 //   - la confirmación y la pantalla «Actualizando Tinta…»;
-//   - el aviso de vuelta atrás si la versión nueva no arrancó.
+//   - el aviso de vuelta atrás (o de «seguimos con la nueva») que deja Rust;
+//   - el aviso de versión incompatible, que nunca deja la PC sin operar.
 
 import { useEffect, useState } from "react";
 import { Outlet } from "react-router-dom";
@@ -27,14 +30,24 @@ import {
 import { Button } from "@/components/ui/button";
 import { useSyncStatus } from "@/hooks/useSyncStatus";
 import { startUpdaterLoop, useUpdater } from "@/hooks/useUpdater";
+import { listenEvent } from "@/lib/tauri-bridge";
 import {
   clearRollbackMarker,
+  isMainWindow,
   readRollbackMarker,
   type RollbackMarker,
 } from "@/lib/updater";
 import { updater as t } from "@/strings/updater";
 
+// «Seguir trabajando» en el aviso de versión incompatible: vuelve a salir
+// después de este rato.
+const SCHEMA_SNOOZE_MS = 60 * 60 * 1000;
+
 export function UpdaterShell() {
+  return isMainWindow() ? <MainUpdaterShell /> : <Outlet />;
+}
+
+function MainUpdaterShell() {
   const updater = useUpdater();
   useEffect(() => startUpdaterLoop(), []);
 
@@ -43,17 +56,35 @@ export function UpdaterShell() {
   // mismo cache para reaccionar al estado schema_upgrade_required.
   const sync = useSyncStatus();
   const schemaStale = sync.data?.state === "schema_upgrade_required";
+  const [schemaSnoozedUntil, setSchemaSnoozedUntil] = useState(0);
+  const showSchema = schemaStale && Date.now() >= schemaSnoozedUntil;
+  useEffect(() => {
+    if (!schemaSnoozedUntil) return;
+    const id = setTimeout(() => setSchemaSnoozedUntil(0), Math.max(0, schemaSnoozedUntil - Date.now()));
+    return () => clearTimeout(id);
+  }, [schemaSnoozedUntil]);
 
-  // Aviso de vuelta atrás: una sola lectura por sesión; clearRollbackMarker
-  // lo borra del disco al cerrarlo.
+  // Aviso de vuelta atrás: se lee al montar y cada vez que Rust avisa un
+  // cambio (la vuelta atrás puede pasar con la app abierta).
+  // clearRollbackMarker lo borra del disco al cerrarlo.
   const [rollback, setRollback] = useState<RollbackMarker | null>(null);
   useEffect(() => {
     let cancelled = false;
-    void readRollbackMarker().then((m) => {
-      if (!cancelled) setRollback(m);
+    const load = () =>
+      void readRollbackMarker()
+        .then((m) => {
+          if (!cancelled) setRollback(m);
+        })
+        .catch(() => undefined);
+    load();
+    let unlisten: (() => void) | null = null;
+    void listenEvent("update_guard_changed", load).then((un) => {
+      if (cancelled) un();
+      else unlisten = un;
     });
     return () => {
       cancelled = true;
+      unlisten?.();
     };
   }, []);
 
@@ -69,10 +100,14 @@ export function UpdaterShell() {
           <div className="max-w-7xl mx-auto px-4 py-2 flex items-start gap-3 text-sm">
             <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" aria-hidden="true" />
             <div className="flex-1 min-w-0">
-              <strong className="font-semibold">{t.rollback.title}</strong>{" "}
-              {rollback.rolled_back && rollback.previous_version
-                ? t.rollback.done(rollback.failed_version, rollback.previous_version)
-                : t.rollback.failed(rollback.failed_version)}
+              {rollback.rolled_back && rollback.previous_version ? (
+                <>
+                  <strong className="font-semibold">{t.rollback.title}</strong>{" "}
+                  {t.rollback.done(rollback.failed_version, rollback.previous_version)}
+                </>
+              ) : (
+                t.rollback.failed(rollback.failed_version)
+              )}
             </div>
             <button
               aria-label={t.rollback.close}
@@ -88,7 +123,7 @@ export function UpdaterShell() {
         </div>
       )}
 
-      {updater.showBanner && updater.available && !schemaStale && (
+      {updater.showBanner && updater.available && !showSchema && (
         <div role="status" className="border-b border-primary/30 bg-primary/10 text-foreground">
           <div className="max-w-7xl mx-auto px-4 py-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-sm">
             <Download className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
@@ -134,35 +169,53 @@ export function UpdaterShell() {
         </AlertDialogContent>
       </AlertDialog>
 
-      <AlertDialog open={schemaStale}>
+      <AlertDialog open={showSchema && !updater.installing}>
         <AlertDialogContent
-          // Sin botón de cerrar — es bloqueante. La única salida es
-          // aplicar el update.
+          // Sin cerrar con Escape: la salida es actualizar o «Seguir
+          // trabajando» (vuelve a salir en una hora).
           onEscapeKeyDown={(e) => e.preventDefault()}
         >
           <AlertDialogHeader>
-            <AlertDialogTitle>Tu versión de Tinta ya no es compatible</AlertDialogTitle>
-            <AlertDialogDescription>
-              Actualiza Tinta para seguir sincronizando y trabajando. {t.confirm.permission}
+            <AlertDialogTitle>{t.schema.title}</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2">
+                <p>{updater.available ? t.schema.bodyUpdate : t.schema.bodyNoUpdate}</p>
+                {updater.available && (
+                  <>
+                    <p className="font-medium text-foreground">{t.confirm.permission}</p>
+                    <p>{updater.ready ? t.confirm.safety : t.confirm.forcedSafety}</p>
+                  </>
+                )}
+              </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogAction
-              disabled={updater.installing || updater.checking}
-              onClick={() => {
-                if (updater.available) {
-                  void updater.installNow();
-                } else {
-                  // No hay update visible todavía — forzamos un check. Pasa
-                  // raras veces (race entre sidecar que ya recibió 426 y el
-                  // manifest todavía sin publicar); el operador puede tocar
-                  // el botón otra vez.
+            <AlertDialogCancel onClick={() => setSchemaSnoozedUntil(Date.now() + SCHEMA_SNOOZE_MS)}>
+              {t.schema.later}
+            </AlertDialogCancel>
+            {updater.available ? (
+              <AlertDialogAction
+                disabled={updater.checking}
+                onClick={(e) => {
+                  e.preventDefault();
+                  // Sin actualizar esta PC no sincroniza: se instala aunque
+                  // falte el instalador de la versión actual.
+                  void updater.installNow({ force: true });
+                }}
+              >
+                {t.schema.update}
+              </AlertDialogAction>
+            ) : (
+              <AlertDialogAction
+                disabled={updater.checking}
+                onClick={(e) => {
+                  e.preventDefault();
                   void updater.triggerCheck().catch(() => undefined);
-                }
-              }}
-            >
-              {updater.installing ? t.installing.title : "Actualizar ahora"}
-            </AlertDialogAction>
+                }}
+              >
+                {t.schema.retry}
+              </AlertDialogAction>
+            )}
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

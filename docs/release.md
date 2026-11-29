@@ -1,12 +1,14 @@
 # Cómo cortar un release de Tinta Desktop
 
-Este doc cubre el flujo de auto-updates implementado en ADR-005. Para los
-instaladores web (descargas iniciales desde el landing), seguir usando el
-tag `desktop-v*` que dispara `build-desktop.yml` — ese pipeline sube a
-`dl.entinta.app` y NO toca el manifest del updater.
+Este doc cubre el flujo de releases y actualizaciones (ADR-005, rehecho
+el 28-nov-2026). Todo sale de **un solo workflow**: el tag `v*.*.*`
+(SemVer) dispara `release.yml`, que compila Windows y macOS, sube los
+instaladores a `dl.entinta.app` y registra la versión en el cloud (sólo
+para los gyms piloto). **Liberar versión** (`promote-release.yml`) la
+libera a todos y mueve `desktop/latest/` (las descargas del landing).
 
-El flujo de **auto-update** usa el tag `v*.*.*` (SemVer) que dispara
-`release.yml`.
+`build-desktop.yml` y el tag `desktop-v*` están deprecados: el primero
+quedó sólo como build manual de prueba (no publica nada).
 
 ---
 
@@ -19,11 +21,11 @@ binario (en `src-tauri/tauri.conf.json` → `plugins.updater.pubkey`), la
 privada vive en GitHub Actions como secret.
 
 ```bash
-# Genera el keystore. Te pide pass twice; guardá esa pass.
+# Genera el keystore. Te pide pass twice; guarda esa pass.
 pnpm tauri signer generate -w ~/.tauri/tinta-updater.key
 
 # La salida imprime el contenido PRIVATE_KEY (base64) y la PUBLIC KEY.
-# Si necesitás recuperar la pública después:
+# Si necesitas recuperar la pública después:
 pnpm tauri signer sign --help   # (la public key está en el header del .pub)
 cat ~/.tauri/tinta-updater.key.pub
 ```
@@ -110,6 +112,9 @@ De ahí en adelante cada gym la recibe con el aviso de §5.
 #   2. src-tauri/Cargo.toml::[package].version
 #   3. package.json::version
 # (idealmente con un script — por ahora manual hasta tener uno).
+# release.yml revisa que las tres coincidan con el tag y se detiene si no:
+# la app reporta la de tauri.conf.json y, si el cloud registra otra, la
+# ofrecería en bucle y la prueba de §5 nunca se activaría.
 
 git add src-tauri/tauri.conf.json src-tauri/Cargo.toml package.json
 git commit -m "release: bump version to X.Y.Z"
@@ -164,8 +169,27 @@ Métricas a mirar antes de liberar:
 
 ### 2.5 Hotfix urgente
 
-Actions → **Release** → Run workflow con `rollout = 100`: registra la
-versión ya liberada y mueve `latest/` en la misma corrida.
+Un hotfix **siempre es una versión nueva** (X.Y.Z+1): bump de §2.1, y
+Actions → **Release** → Run workflow con el tag y `rollout = 100` para
+registrarla ya liberada y mover `latest/` en la misma corrida. Sáltate el
+piloto sólo si el fix es chico y la versión anterior está rompiendo algo
+en todos los gyms.
+
+**Nunca vuelvas a correr el release de una versión ya publicada** para
+«arreglarla»: la recompilación produce otros bytes y los gyms ya tienen
+guardado (y verificado) el instalador original para poder regresar. El
+pipeline lo impide: si `desktop/vX.Y.Z/` ya existe con otros bytes o el
+cloud ya tiene esa versión con otra firma, se detiene en rojo. Re-correr
+con los mismos bytes (ej. sólo el job `publish`) sí es seguro.
+
+### 2.6 Orden con el cloud
+
+- **Primero el cloud, luego el desktop.** Despliega `cuadra-core` (cloud)
+  antes de cortar la versión del desktop que lo necesita.
+- **No enciendas en el cloud ni en el dashboard nada que necesite el
+  schema de la versión N del desktop hasta que N esté liberada a todos**
+  (§2.4) y los gyms la hayan instalado. Mientras tanto, los gyms con N-1
+  verían el aviso de versión incompatible.
 
 ---
 
@@ -174,7 +198,9 @@ versión ya liberada y mueve `latest/` en la misma corrida.
 ### 3.1 Detener una versión
 
 Actions → **Liberar versión** con la versión y `rollout = 0`: vuelve a ser
-sólo piloto y los gyms que todavía no la instalaron dejan de recibirla.
+sólo piloto y los gyms que todavía no la instalaron dejan de recibirla
+(justo antes de instalar, el desktop vuelve a preguntar al cloud, así que
+aunque ya la hayan bajado no la instalan).
 `latest/` no se toca; si ya apuntaba a la versión mala, súbelo a mano a la
 anterior (copia `desktop/vX.Y.W/*` → `desktop/latest/*` en R2).
 
@@ -188,12 +214,19 @@ con el fix, por §2.5 si es urgente.
 Eso lo resuelve el desktop solo (§5): restaura la copia de la base, vuelve
 a instalar la versión anterior y no vuelve a ofrecer la que falló. El gym
 ve «Tinta regresó a la versión anterior» y llega `auto_rollback` a la
-telemetry.
+telemetry (con la causa en `reason`).
+
+Para diagnosticar, en `%APPDATA%/app.tinta.desktop/backups/` queda
+`sidecar-<versión que falló>.log`, y los archivos de la base de la versión
+fallida quedan como `tinta.db.descartada` (+ `-wal`) hasta la próxima
+vuelta atrás. Si el operador eligió «Seguir con esta versión», la
+telemetry trae `rolled_back=false`: llámales.
 
 ### 3.3 Registrar manualmente (si el POST automático falló)
 
-Si el job `publish` perdió el POST al cloud, los binarios igual están en
-R2. Registrar con el mismo endpoint que usa el pipeline:
+Si el job `publish` falló al registrar (queda en rojo), los binarios igual
+están en R2. Lo más simple es re-correr sólo ese job (mismos bytes, es
+seguro). Si no, registrar con el mismo endpoint que usa el pipeline:
 
 ```bash
 # El .sig es el del NSIS (artifact de la corrida o GitHub Release).
@@ -225,31 +258,69 @@ puede o no traer migración; un PATCH normalmente no.
 
 ## 5. Cómo se actualiza Tinta en el gym
 
-Desde la actualización segura (28-nov-2026):
+Desde la actualización segura (28-nov-2026). Sólo la ventana principal
+busca y avisa: el kiosko y la ventana flotante (las ven los socios) no.
 
-1. **Buscar.** Al abrir y cada 6 h, con el `gym_id` (piloto primero).
-2. **Preparar en segundo plano.** Descarga la versión nueva (firma
-   ed25519 verificada) y guarda el instalador verificado de la versión
-   **actual** en `%APPDATA%/app.tinta.desktop/backups/`, pedido a
-   `GET /api/v1/releases/version/windows/<versión>`. Sin ese respaldo no
-   se ofrece instalar.
+1. **Buscar.** Al abrir y cada 6 h, con el `gym_id` (piloto primero). El
+   cloud ofrece la versión **más alta** que le toca a ese gym, nunca una
+   más vieja que la instalada.
+2. **Preparar en segundo plano.** Rust baja, una descarga a la vez y con
+   30 min de límite, el instalador de la versión nueva y el de la
+   **actual** (`GET /api/v1/releases/version/windows/<versión>`), los dos
+   con firma ed25519 verificada. Los guarda en
+   `%APPDATA%/app.tinta.desktop/backups/` con su sha256 al lado, que se
+   vuelve a revisar antes de usarlos. Sin los dos no sale el aviso; si
+   falla la red, reintenta cada 30 min.
 3. **Avisar, nunca forzar.** Arriba aparece «Hay una versión nueva de
    Tinta» con «Actualizar ahora» / «Más tarde» (4 h). Tinta se instala
    para todos los usuarios de la PC, así que **Windows pide permiso en
    cada actualización**: alguien tiene que dar «Sí». Por eso no hay
    instalación nocturna ni al cerrar.
-4. **Instalar.** Apaga el sidecar, copia `tinta.db` (+ `-wal`/`-shm`) a
-   `backups/db-antes-de-actualizar/`, deja la versión nueva «a prueba»
-   (`update-pending.json`) y lanza el instalador.
-5. **Prueba.** La versión nueva queda confirmada cuando el sidecar
-   arranca (migraciones incluidas) y aguanta 15 s. Si el sidecar se rinde,
-   o si dos arranques seguidos no llegan a confirmarse, se hace la vuelta
-   atrás (en el tercero).
-6. **Vuelta atrás.** Restaura la copia de la base, reinstala la versión
-   anterior desde el respaldo (otra vez «Sí» de Windows), marca la versión
-   fallida para no ofrecerla de nuevo (`update-skip.json`) y avisa al
-   operador. Si no hay instalador de respaldo o Windows no da permiso,
-   avisa que llamen a soporte.
+4. **Instalar.** Primero vuelve a preguntar al cloud (si la versión se
+   detuvo, ya no se instala). Luego apaga el sidecar y el lector de
+   huellas, copia `tinta.db` (+ `-wal`) a `backups/`, deja la versión
+   nueva «a prueba» (`update-pending.json`) y lanza el instalador
+   revisando que Windows lo haya arrancado. Si en el permiso le dan
+   «No», Tinta **sigue abierta** como estaba y avisa que no se instaló.
+5. **Prueba.** La versión nueva queda confirmada cuando la pantalla
+   principal cargó y el sidecar le respondió, **y** el sidecar lleva
+   120 s arriba sin reiniciarse. Se regresa a la anterior si: el sidecar
+   no queda listo en 10 min, la pantalla no reporta en 3 min después de
+   que el sidecar quedó listo, el sidecar se reinicia 3 veces o se rinde,
+   o dos arranques seguidos no llegan a confirmarse (en el tercero ni se
+   levanta el sidecar). Mientras está a prueba no busca ni baja otra
+   versión.
+6. **Vuelta atrás.** Apaga el sidecar y el lector, guarda el log,
+   cambia la base por la copia de antes de actualizar (los archivos de la
+   versión nueva quedan como `*.descartada`; si algo falla a medio cambio
+   se deshace y no se lanza nada) y reinstala la versión anterior desde
+   el respaldo (otra vez «Sí» de Windows). Marca la versión fallida para
+   no ofrecerla de nuevo (`update-skip.json`) y avisa al operador.
+   - Si Windows no da permiso o no se pudo cambiar la base, el operador
+     elige **«Reintentar»** o **«Seguir con esta versión»** (la base
+     vuelve a quedar como estaba con la nueva). Nunca queda atorado en un
+     ciclo.
+   - Si no hay instalador de respaldo, sigue con la versión nueva sin
+     tocar la base y avisa que llamen a soporte.
+7. **Una sola instancia.** `tinta.lock` en la carpeta de datos impide
+   abrir Tinta dos veces (dos sidecars sobre la misma base). Al
+   reiniciarse sola espera hasta 15 s a que la anterior suelte el lock.
+
+**Aviso de versión incompatible** (el cloud ya no acepta el schema de la
+PC): se puede cerrar con «Seguir trabajando» (la operación sigue offline)
+y ofrece «Actualizar ahora» aunque falte el instalador de la versión
+actual (en ese caso no hay vuelta atrás y lo dice).
+
+**Lo que la vuelta atrás NO cubre:**
+
+- La llave de las huellas (GMK) y `uploads/` (fotos) no se restauran: si
+  la versión nueva los cambió, se quedan así.
+- En una PC con varias cuentas de Windows, cada cuenta tiene su propia
+  carpeta de datos: la copia y la vuelta atrás son de la cuenta que
+  actualizó.
+- Un apagón a media instalación puede dejar archivos de las dos
+  versiones; reinstalar la versión de `backups/` lo arregla.
 
 Pendiente de validar en Windows real (gym piloto): instalador `/UPDATE`
-hacia una versión anterior y el flujo de vuelta atrás completo.
+hacia una versión anterior, «No» en el permiso de Windows y el flujo de
+vuelta atrás completo.
