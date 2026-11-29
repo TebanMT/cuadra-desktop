@@ -27,11 +27,14 @@
 #   archivo (nsis/*.exe.sig). El MSI también se sube a R2 para descarga directa
 #   (GPO-friendly) pero NO es el artifact del updater.
 #
-# Por qué rollout 100 (no staged):
-#   El updater de Tauri NO manda el header X-Tinta-Gym-ID, y el cloud
-#   (releases get_latest.inRolloutBucket) NO ofrece releases con rollout<100 a
-#   clientes sin gym_id. Con rollout<100 → 204 a todos → nadie actualiza.
-#   Hasta cablear el gym_id en el request del updater, rollout SIEMPRE 100.
+# Liberación en dos pasos (desde 28-nov-2026):
+#   1. El tag registra la versión con rollout 0: el cloud SÓLO se la ofrece a
+#      los gyms piloto (TINTA_RELEASE_PILOT_GYMS en el cloud; el desktop manda
+#      X-Tinta-Gym-ID desde la versión que trae este cambio).
+#   2. Cuando el piloto la usó sin problemas, el workflow «Liberar versión»
+#      (promote-release.yml) la sube a rollout 100 y le llega a todos. Mientras
+#      tanto, los demás gyms siguen recibiendo la última versión liberada.
+#   Hotfix urgente: workflow_dispatch de este workflow con rollout 100.
 #
 # IMPORTANTE — firma del updater:
 #   El `.sig` sólo se genera si `bundle.createUpdaterArtifacts: true` está en
@@ -69,9 +72,9 @@ on:
         description: "Ref de cuadra-core a bundlear (tag/branch/SHA). Vacío usa TINTA_CORE_REF."
         required: false
       rollout:
-        description: "rollout_percent del manifest (0-100). Default 100."
+        description: "rollout_percent del manifest (0 = sólo gyms piloto, 100 = todos). Default 0."
         required: false
-        default: "100"
+        default: "0"
       skip_manifest:
         description: "No registrar el manifest en el cloud (sólo buildea/sube a R2)."
         type: boolean
@@ -99,7 +102,7 @@ env:
   # el desktop, o pásalo en el input core_ref del workflow_dispatch. "main" =
   # siempre el último commit (cómodo, pero NO reproducible). El SHA exacto que
   # se bundlee queda en el log del step "Checkout tinta-core".
-  TINTA_CORE_REF: v1.2.9
+  TINTA_CORE_REF: v1.2.10
   GO_VERSION: "1.25"
   NODE_VERSION: "20"
   RUST_TOOLCHAIN: "stable"
@@ -139,16 +142,28 @@ jobs:
       - name: Derive version from tag
         id: version
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
           # tag "v1.2.3" → "1.2.3"; dispatch con input tag → ese; sin nada →
           # leer tauri.conf.json.
-          if [ -n "${{ inputs.tag }}" ]; then
-            VERSION="${{ inputs.tag }}"
-            VERSION="${VERSION#v}"
+          CONF=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          PKG=$(node -p "require('./package.json').version")
+          CARGO=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -1)
+          if [ -n "${INPUT_TAG}" ]; then
+            VERSION="${INPUT_TAG#v}"
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+            VERSION="${CONF}"
+          fi
+          # Las cuatro tienen que coincidir: el binario reporta la de
+          # tauri.conf.json; si el manifest registra otra, el updater la ofrece
+          # en bucle y la prueba/vuelta atrás (boot_guard) nunca se activa.
+          if [ "${VERSION}" != "${CONF}" ] || [ "${VERSION}" != "${PKG}" ] || [ "${VERSION}" != "${CARGO}" ]; then
+            echo "::error::Versiones distintas: release=${VERSION} tauri.conf.json=${CONF} package.json=${PKG} Cargo.toml=${CARGO}. Haz el bump de las tres antes del tag."
+            exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Releasing v${VERSION}"
@@ -393,6 +408,9 @@ jobs:
         # del updater apunta al NSIS .exe versionado; /latest/ es para los CTAs
         # de descarga del landing/dashboard. Renombrar el archivo NO cambia los
         # bytes → el .sig del manifest sigue siendo válido.
+        # /latest/ sólo se mueve con rollout 100: con rollout 0 (piloto) lo
+        # mueve «Liberar versión» (promote-release.yml), para que una
+        # instalación nueva nunca reciba una versión que sólo probó el piloto.
         # Se salta con skip_r2 (gating en bash; en push siempre corre).
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_r2) }}
         env:
@@ -403,6 +421,7 @@ jobs:
           VERSION: ${{ needs.release-windows.outputs.version }}
           NSIS: ${{ steps.win.outputs.nsis }}
           MSI: ${{ steps.win.outputs.msi }}
+          ROLLOUT: ${{ inputs.rollout }}
         run: |
           set -euo pipefail
           if [ -z "${R2_ENDPOINT}" ] || [ -z "${R2_BUCKET}" ] || [ -z "${R2_ACCESS_KEY_ID}" ]; then
@@ -420,37 +439,67 @@ jobs:
           # región de AWS por defecto (us-west-2) que R2 rechaza con
           # InvalidRegionName, así que cada llamada fija --region auto.
 
+          R2=(--endpoint-url "${R2_ENDPOINT}" --profile r2 --region auto)
           upload() {
             local file="$1" key="$2" cache="$3" content_type="$4"
             [ -f "$file" ] || { echo "  ⊘ skip (no existe): $file"; return 0; }
+            local sha
+            sha=$(sha256sum "$file" | cut -d' ' -f1)
             echo "  → s3://${R2_BUCKET}/${key}"
-            aws s3 cp "${file}" "s3://${R2_BUCKET}/${key}" \
-              --endpoint-url "${R2_ENDPOINT}" --profile r2 --region auto \
+            aws s3 cp "${file}" "s3://${R2_BUCKET}/${key}" "${R2[@]}" \
               --cache-control "${cache}" --content-type "${content_type}" \
-              --only-show-errors
+              --metadata "sha256=${sha}" --only-show-errors
+          }
+          # Los objetos versionados (desktop/v<ver>/) son inmutables: el cloud
+          # ya registró la firma de esos bytes y los gyms guardan ese
+          # instalador para regresar. Re-correr el release recompila (bytes
+          # distintos): subirlos encima rompería la verificación de firma.
+          # Mismos bytes (re-run sólo de este job) → se salta; distintos → error.
+          upload_versioned() {
+            local file="$1" key="$2" cache="$3" content_type="$4"
+            [ -f "$file" ] || { echo "  ⊘ skip (no existe): $file"; return 0; }
+            local sha existing
+            sha=$(sha256sum "$file" | cut -d' ' -f1)
+            if existing=$(aws s3api head-object --bucket "${R2_BUCKET}" --key "${key}" "${R2[@]}" \
+                --query 'Metadata.sha256' --output text 2>/dev/null); then
+              if [ "${existing}" = "${sha}" ]; then
+                echo "  = ya estaba igual: s3://${R2_BUCKET}/${key}"
+                return 0
+              fi
+              echo "::error::${key} ya existe con otros bytes (sha256 ${existing:-desconocido}). Para publicar cambios haz el bump a una versión nueva; nunca se reemplaza una versión publicada."
+              exit 1
+            fi
+            upload "$file" "$key" "$cache" "$content_type"
           }
 
           IMMUT="public, max-age=31536000, immutable"
           SHORT="public, max-age=300"
 
+          # /latest/ sólo si esta versión ya va para todos (ver arriba).
+          if [ "${ROLLOUT:-0}" = "100" ]; then
+            latest() { upload "$@"; }
+          else
+            latest() { echo "  ⊘ /latest/ sin cambios (rollout ${ROLLOUT:-0}: sólo piloto): $2"; }
+          fi
+
           # Windows NSIS (artifact del updater) + MSI (descarga directa).
-          upload "${NSIS}" "desktop/v${VERSION}/Tinta-Setup.exe" "${IMMUT}" "application/octet-stream"
-          upload "${NSIS}" "desktop/latest/Tinta-Setup.exe"      "${SHORT}" "application/octet-stream"
+          upload_versioned "${NSIS}" "desktop/v${VERSION}/Tinta-Setup.exe" "${IMMUT}" "application/octet-stream"
+          latest "${NSIS}" "desktop/latest/Tinta-Setup.exe"      "${SHORT}" "application/octet-stream"
           if [ -n "${MSI}" ]; then
-            upload "${MSI}" "desktop/v${VERSION}/Tinta.msi" "${IMMUT}" "application/x-msi"
-            upload "${MSI}" "desktop/latest/Tinta.msi"      "${SHORT}" "application/x-msi"
+            upload_versioned "${MSI}" "desktop/v${VERSION}/Tinta.msi" "${IMMUT}" "application/x-msi"
+            latest "${MSI}" "desktop/latest/Tinta.msi"      "${SHORT}" "application/x-msi"
           fi
 
           # macOS DMG (descarga sólo — NO entra al manifest del updater).
           DMG_ARM64=$(find artifacts \( -name '*aarch64*.dmg' -o -name '*arm64*.dmg' \) 2>/dev/null | head -1 || true)
           DMG_X64=$(find artifacts \( -name '*x86_64*.dmg' -o -name '*x64*.dmg' \) 2>/dev/null | head -1 || true)
           if [ -n "${DMG_ARM64}" ]; then
-            upload "${DMG_ARM64}" "desktop/v${VERSION}/Tinta-arm64.dmg" "${IMMUT}" "application/x-apple-diskimage"
-            upload "${DMG_ARM64}" "desktop/latest/Tinta-arm64.dmg"      "${SHORT}" "application/x-apple-diskimage"
+            upload_versioned "${DMG_ARM64}" "desktop/v${VERSION}/Tinta-arm64.dmg" "${IMMUT}" "application/x-apple-diskimage"
+            latest "${DMG_ARM64}" "desktop/latest/Tinta-arm64.dmg"      "${SHORT}" "application/x-apple-diskimage"
           fi
           if [ -n "${DMG_X64}" ]; then
-            upload "${DMG_X64}" "desktop/v${VERSION}/Tinta-x64.dmg" "${IMMUT}" "application/x-apple-diskimage"
-            upload "${DMG_X64}" "desktop/latest/Tinta-x64.dmg"      "${SHORT}" "application/x-apple-diskimage"
+            upload_versioned "${DMG_X64}" "desktop/v${VERSION}/Tinta-x64.dmg" "${IMMUT}" "application/x-apple-diskimage"
+            latest "${DMG_X64}" "desktop/latest/Tinta-x64.dmg"      "${SHORT}" "application/x-apple-diskimage"
           fi
 
           # Si build-macos NO se saltó pero igual no hay DMGs, algo falló en
@@ -463,15 +512,16 @@ jobs:
           echo ""
           echo "✓ Subido a R2 v${VERSION}:"
           echo "  https://dl.entinta.app/desktop/v${VERSION}/Tinta-Setup.exe   ← manifest del updater"
-          echo "  https://dl.entinta.app/desktop/latest/Tinta-Setup.exe"
+          [ "${ROLLOUT:-0}" = "100" ] && echo "  https://dl.entinta.app/desktop/latest/Tinta-Setup.exe"
+          true
 
       - name: Register release with cloud manifest
         # POST al endpoint admin del cloud para que el updater devuelva esta
         # versión. La URL es la pública de R2 (el desktop es privado → la URL de
         # GitHub Release fallaría la descarga anónima). El .sig es el del MISMO
-        # archivo NSIS. rollout 100 (el updater no manda gym_id; <100 = nadie
-        # actualiza). Si falla, los binarios YA están en R2 + GH Release para
-        # fallback manual. Se salta con skip_manifest.
+        # archivo NSIS. rollout 0 = sólo gyms piloto hasta «Liberar versión»
+        # (ver cabecera). Si falla, los binarios YA están en R2 + GH Release
+        # para fallback manual. Se salta con skip_manifest.
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_manifest) }}
         env:
           ADMIN_TOKEN: ${{ secrets.RELEASES_ADMIN_TOKEN }}
@@ -480,8 +530,10 @@ jobs:
           NSIS_SIG: ${{ needs.release-windows.outputs.nsis_signature }}
           ROLLOUT: ${{ inputs.rollout }}
         run: |
-          # -uo pipefail pero NO -e: manejamos el rc del curl a mano para no
-          # tumbar el job si el cloud rechaza (los binarios ya están en R2).
+          # -uo pipefail pero NO -e: manejamos el rc del curl a mano para dar
+          # un error claro por caso (los binarios ya están en R2). Cualquier
+          # cosa distinta de «registrada» deja el job en rojo: una versión
+          # sin registrar no le llega a nadie y no sirve para regresar.
           set -uo pipefail
           if [ -z "${ADMIN_TOKEN}" ] || [ -z "${CLOUD_URL}" ]; then
             echo "::warning::Binarios en R2 pero manifest NO registrado: faltan RELEASES_ADMIN_TOKEN o TINTA_CLOUD_URL. Registralo manualmente (ver docs/release.md)."
@@ -491,7 +543,12 @@ jobs:
             echo "::error::nsis_signature vacío — el build no produjo el .sig (¿createUpdaterArtifacts?). Abortando el registro."
             exit 1
           fi
-          ROLLOUT="${ROLLOUT:-100}"
+          # Tag push → inputs.rollout vacío → 0 (sólo piloto).
+          ROLLOUT="${ROLLOUT:-0}"
+          if ! [[ "${ROLLOUT}" =~ ^[0-9]+$ ]] || [ "${ROLLOUT}" -gt 100 ]; then
+            echo "::error::rollout inválido: '${ROLLOUT}' (0-100)."
+            exit 1
+          fi
           URL="https://dl.entinta.app/desktop/v${VERSION}/Tinta-Setup.exe"
           echo "Registrando v${VERSION} → ${URL} (rollout ${ROLLOUT})"
           # jq arma el JSON de forma segura (escapa el .sig). --argjson para el
@@ -523,23 +580,28 @@ jobs:
             201)
               echo "✓ Manifest registrado (201)." ;;
             409)
-              # El cloud devuelve 409 si ya existe (version+target+channel es
-              # UNIQUE). Re-run idempotente → ok. (Requiere que el cloud mapee el
-              # UNIQUE a 409; hoy devuelve 500 → cae al caso 5xx de abajo.)
-              echo "::notice::v${VERSION} ya estaba registrado (409). Idempotente, ok." ;;
+              # Ya existe (version+target+channel es UNIQUE). Sólo es un re-run
+              # idempotente si la firma registrada es la de ESTOS bytes; si no,
+              # el cloud ofrecería un archivo que no pasa la verificación.
+              REG=$(curl -sS --fail "${CLOUD_URL}/api/v1/releases/version/windows/${VERSION}" \
+                | jq -r '.signature // empty') || REG=""
+              if [ -n "${REG}" ] && [ "${REG}" = "${NSIS_SIG}" ]; then
+                echo "::notice::v${VERSION} ya estaba registrado con esta misma firma (409). Idempotente, ok."
+              else
+                echo "::error::v${VERSION} ya está registrado con OTRA firma. Nunca se reemplaza una versión publicada: haz el bump a una versión nueva."
+                exit 1
+              fi ;;
             400|401|503)
               # Errores de configuración reales: hay que arreglarlos.
               echo "::error::Registro rechazado (HTTP ${HTTP}): ${BODY}"
               echo "  400=payload inválido · 401=RELEASES_ADMIN_TOKEN no matchea el del cloud · 503=token vacío en el cloud."
               exit 1 ;;
             000)
-              echo "::warning::No se pudo contactar al cloud (red/timeout). Binarios en R2; registrá el manifest manualmente (docs/release.md)." ;;
+              echo "::error::No se pudo contactar al cloud (red/timeout). Binarios en R2 pero la versión NO está registrada: re-corre este job o regístrala a mano (docs/release.md §3.3)."
+              exit 1 ;;
             *)
-              # 5xx — incluye el 500 que HOY devuelve el cloud ante el UNIQUE en
-              # un re-run del MISMO version. No bloquea: los binarios ya están en
-              # R2. Si NO es un re-run, revisá el cloud manualmente.
-              echo "::warning::Registro devolvió HTTP ${HTTP}: ${BODY}"
-              echo "  (Re-run del mismo version → el cloud choca contra el UNIQUE y devuelve 500. Binarios ya en R2.)" ;;
+              echo "::error::Registro devolvió HTTP ${HTTP}: ${BODY}. Binarios en R2 pero la versión NO está registrada (docs/release.md §3.3)."
+              exit 1 ;;
           esac
 
       - name: Create GitHub Release (backup interno)

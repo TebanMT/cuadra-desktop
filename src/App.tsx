@@ -15,6 +15,30 @@ import { queryClient } from "@/lib/queryClient";
 import { setOnPlanRequired, setOnSubscriptionInactive } from "@/lib/api";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { BiometricEventsProvider } from "@/lib/biometricEventsProvider";
+import { reportHealthyOnce } from "@/lib/updater";
+
+// Una versión recién instalada sólo se da por buena cuando la pantalla
+// principal cargó y el sidecar le respondió (boot_guard.rs). Vive en la raíz
+// —no en UpdaterShell— para contar también en la pantalla de login.
+const HEALTH_RETRY_MS = 5000;
+
+function useReportAppHealthy(state: string, url: string | null) {
+  useEffect(() => {
+    if (state !== "ready" || !url) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const attempt = async () => {
+      if (cancelled) return;
+      if (await reportHealthyOnce(url)) return;
+      if (!cancelled) timer = setTimeout(() => void attempt(), HEALTH_RETRY_MS);
+    };
+    void attempt();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [state, url]);
+}
 
 function Bootstrapped() {
   useHydrateAuth();
@@ -63,7 +87,8 @@ function Bootstrapped() {
 }
 
 export default function App() {
-  const { state } = useSidecarUrl();
+  const { state, url } = useSidecarUrl();
+  useReportAppHealthy(state, url);
 
   return (
     <ErrorBoundary>

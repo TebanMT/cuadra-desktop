@@ -1,40 +1,73 @@
-// updater.ts — wrapper sobre @tauri-apps/plugin-updater con telemetry
-// hacia el cloud (ADR-005 §7). Aislado en /lib porque el hook (useUpdater)
-// es sólo el orquestador del UI; la lógica de check/download/install/report
-// vive acá para que sea testeable y reusable desde Ajustes ("Buscar
-// actualizaciones") sin duplicar.
+// updater.ts — búsqueda de versiones nuevas (plugin updater) + puente a los
+// comandos Rust que descargan, instalan y vigilan la actualización, con
+// telemetry hacia el cloud (ADR-005 §7). El hook (useUpdater) sólo
+// orquesta el UI; la lógica vive acá para que sea testeable.
+//
+// Flujo (rehecho 28-nov-2026 y endurecido tras la auditoría):
+//   1. checkForUpdate manda X-Tinta-Gym-ID: el cloud ofrece primero las
+//      versiones nuevas a los gyms piloto. Sólo pregunta; no baja nada.
+//   2. prepareUpdate, en segundo plano (Rust, una descarga a la vez): deja
+//      en backups/ el instalador verificado de la versión NUEVA y el de la
+//      ACTUAL, que es a dónde se regresa si la nueva no arranca.
+//   3. applyUpdate, sólo cuando el operador lo pide: Rust apaga el sidecar,
+//      copia la base, deja la versión nueva a prueba y lanza el instalador
+//      revisando que Windows lo haya arrancado. Tinta se instala para todos
+//      los usuarios, así que Windows pide permiso: si le dicen «No», Tinta
+//      sigue abierta y no pasa nada.
+//   4. reportHealthyOnce: la ventana principal avisa que cargó y que el
+//      sidecar le respondió — parte de lo que confirma una versión nueva.
+// Sólo la ventana principal corre esto (kiosko y flotante no).
 
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isTauri } from "./utils";
 import { api } from "./api";
+import { MAIN_WINDOW_LABEL } from "./windowLabels";
+
+/** La ventana principal (no el kiosko ni la flotante). Fuera de Tauri, sí. */
+export function isMainWindow(): boolean {
+  if (!isTauri()) return true;
+  try {
+    return getCurrentWindow().label === MAIN_WINDOW_LABEL;
+  } catch {
+    return true;
+  }
+}
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const core = await import("@tauri-apps/api/core");
+  return core.invoke<T>(cmd, args);
+}
+
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
 
 // ---------------------------------------------------------------------------
-// Auto-rollback marker (ADR-005 §2.5)
+// Marker de vuelta atrás (ver src-tauri/src/boot_guard.rs)
 // ---------------------------------------------------------------------------
-// Cuando el binario crashea 2x seguidas, Rust escribe un marker en disco
-// con la versión que falló + timestamp. El FE lo lee al boot para mostrar
-// un banner; cuando el dueño lo cierra, llamamos clearRollbackMarker.
+// Cuando la versión nueva no arranca, Rust regresa a la anterior (o, si no
+// puede, sigue con la nueva) y deja este marker. El FE lo lee para avisar;
+// cuando el operador lo cierra, llamamos clearRollbackMarker.
 
 export interface RollbackMarker {
   at: string;
   failed_version: string;
+  previous_version: string | null;
   fail_count: number;
+  /** true = se reinstaló la anterior; false = se siguió con la nueva. */
   rolled_back: boolean;
+  reason?: string | null;
 }
 
 export async function readRollbackMarker(): Promise<RollbackMarker | null> {
   if (!isTauri()) return null;
-  const { invoke } = await import("@tauri-apps/api/core");
   const res = await invoke<RollbackMarker | null>("read_auto_rollback_marker");
   if (res) {
-    // Reportamos el evento auto_rollback como telemetry — first sighting
-    // (idempotente: el marker dura hasta que el usuario lo cierra, pero
-    // el reportTelemetry de abajo no se llama en loop porque
-    // UpdaterShell sólo lee el marker una vez por sesión).
     void reportTelemetry({
       kind: "auto_rollback",
       from: res.failed_version,
-      to: "previous-installer",
-      reason: `boot-fail-count=${res.fail_count}, rolled_back=${res.rolled_back}`,
+      to: res.rolled_back ? (res.previous_version ?? "previous-installer") : res.failed_version,
+      reason: `${res.reason ?? "sin causa"}; arranques=${res.fail_count}, rolled_back=${res.rolled_back}`,
     });
   }
   return res;
@@ -42,21 +75,46 @@ export async function readRollbackMarker(): Promise<RollbackMarker | null> {
 
 export async function clearRollbackMarker(): Promise<void> {
   if (!isTauri()) return;
-  const { invoke } = await import("@tauri-apps/api/core");
   await invoke("clear_auto_rollback_marker");
 }
 
-// Eventos que enviamos al cloud (ADR-005 §7). El cloud los persiste en
-// `update_events` (tabla que se agregaría post-v1 — por ahora consumo
-// silencioso si el endpoint no existe). No nos importa fallar acá: la
-// telemetry es best-effort, no debe interrumpir el flujo de update.
+// Estado de la prueba de una versión recién instalada. Mientras no sea
+// "normal" el FE no busca ni descarga otra versión.
+export type GuardState = "normal" | "probation" | "rolling_back";
+
+export async function guardState(): Promise<GuardState> {
+  if (!isTauri()) return "normal";
+  return invoke<GuardState>("update_guard_state").catch(() => "normal" as const);
+}
+
+/**
+ * Avisa a Rust que la ventana principal cargó y que el sidecar responde.
+ * true = no hace falta repetir (avisado, o no aplica: fuera de Tauri o en
+ * otra ventana). Cualquier respuesta HTTP menor a 500 cuenta: un 401/402
+ * también prueba que el sidecar está vivo.
+ */
+export async function reportHealthyOnce(sidecarUrl: string): Promise<boolean> {
+  if (!isTauri() || !isMainWindow()) return true;
+  try {
+    const res = await fetch(`${sidecarUrl}/health`, { cache: "no-store" });
+    if (res.status >= 500) return false;
+    await invoke("report_app_healthy");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry (ADR-005 §7). Best-effort: no debe interrumpir el flujo.
+// ---------------------------------------------------------------------------
+
 export type UpdateEvent =
   | { kind: "update_check"; currentVersion: string }
   | { kind: "update_available"; currentVersion: string; newVersion: string }
   | { kind: "update_download_started"; newVersion: string }
   | { kind: "update_download_completed"; newVersion: string }
   | { kind: "update_apply_started"; newVersion: string }
-  | { kind: "update_apply_succeeded"; newVersion: string }
   | { kind: "update_apply_failed"; newVersion: string; reason: string }
   | { kind: "auto_rollback"; from: string; to: string; reason: string };
 
@@ -64,16 +122,15 @@ export async function reportTelemetry(evt: UpdateEvent): Promise<void> {
   try {
     await api.post("/api/v1/telemetry/update-event", evt);
   } catch {
-    // Silencio intencional. La telemetry no debe romper el flujo;
-    // el peor caso es que perdamos visibilidad de un update event,
-    // no que un cliente quede sin actualizar.
+    // Silencio intencional: perder un evento no debe dejar a nadie sin
+    // actualizar.
   }
 }
 
-// CheckResult es lo que devuelve checkForUpdate(). Mantiene un wrapper
-// simple sobre el shape de Tauri para que el hook no tenga que conocer la
-// API del plugin directamente — útil si tenemos que swappear backend en
-// el futuro (e.g. Sentry-based update channel).
+// ---------------------------------------------------------------------------
+// Buscar, preparar, instalar
+// ---------------------------------------------------------------------------
+
 export interface UpdateInfo {
   version: string;
   notes: string | null;
@@ -87,87 +144,100 @@ export interface CheckResult {
   current?: string;
 }
 
-// Carga lazy del plugin: import() asíncrono evita pagar el costo al boot
-// si el FE se está cargando fuera de Tauri (dev en browser, vitest).
-async function loadPlugin() {
-  if (!isTauri()) return null;
-  const mod = await import("@tauri-apps/plugin-updater");
-  return mod;
-}
+// La versión ofrecida en el último check. El check, la descarga en segundo
+// plano y el botón comparten esta referencia, así que el botón instala
+// exactamente la versión que se preparó.
+let offered: UpdateInfo | null = null;
 
-export async function checkForUpdate(currentVersion: string): Promise<CheckResult> {
+export async function checkForUpdate(currentVersion: string, gymId?: string | null): Promise<CheckResult> {
   void reportTelemetry({ kind: "update_check", currentVersion });
-  const plugin = await loadPlugin();
-  if (!plugin) {
-    // Fuera de Tauri (dev en browser) — devolvemos "sin update" para que
-    // la UI no rompa. En producción siempre estamos dentro de Tauri.
+  if (!isTauri()) {
+    // Fuera de Tauri (dev en browser) — "sin update" para que la UI no rompa.
     return { available: false };
   }
-  const update = await plugin.check();
+  const plugin = await import("@tauri-apps/plugin-updater");
+  const update = await plugin.check({
+    timeout: 30_000,
+    ...(gymId ? { headers: { "X-Tinta-Gym-ID": gymId } } : {}),
+  });
   if (!update) {
+    offered = null;
     return { available: false, current: currentVersion };
   }
-  void reportTelemetry({
-    kind: "update_available",
-    currentVersion,
-    newVersion: update.version,
-  });
-  return {
-    available: true,
-    current: currentVersion,
-    info: {
-      version: update.version,
-      notes: update.body ?? null,
-      pubDate: update.date ?? null,
-    },
-  };
+  // La versión que se regresó por no arrancar no se vuelve a ofrecer.
+  const skipped = await invoke<string | null>("get_skipped_update_version").catch(() => null);
+  if (skipped && skipped === update.version) {
+    offered = null;
+    return { available: false, current: currentVersion };
+  }
+  const info: UpdateInfo = { version: update.version, notes: update.body ?? null, pubDate: update.date ?? null };
+  offered = info;
+  void reportTelemetry({ kind: "update_available", currentVersion, newVersion: update.version });
+  return { available: true, current: currentVersion, info };
 }
 
-// downloadAndInstall encadena los tres steps y reporta cada uno. relaunch
-// dispara reinicio de la app — el caller decide cuándo invocarlo (ahora vs.
-// al cerrar). En el flujo silencioso default sólo reportamos
-// apply_succeeded y dejamos que el ciclo natural de cerrar/abrir aplique
-// el update; con `restartNow=true` (botón manual en Ajustes / modal de
-// schema upgrade) llamamos relaunch().
-export async function downloadAndInstall(
-  newVersion: string,
-  restartNow: boolean,
-): Promise<{ ok: true } | { ok: false; reason: string }> {
-  const plugin = await loadPlugin();
-  if (!plugin) return { ok: false, reason: "no-tauri" };
+export interface PreparedFiles {
+  /** Instalador verificado de la versión instalada (para regresar). */
+  current: boolean;
+  /** Instalador verificado de la versión nueva. */
+  new: boolean;
+}
 
-  const update = await plugin.check();
-  if (!update) {
-    return { ok: false, reason: "no-update-available" };
-  }
+// prepareUpdate deja listos los dos instaladores. Idempotente: lo ya
+// guardado no se vuelve a bajar. Lanza si falla la red (el hook reintenta).
+export async function prepareUpdate(currentVersion: string): Promise<PreparedFiles> {
+  const target = offered;
+  if (!target) return { current: false, new: false };
+  void reportTelemetry({ kind: "update_download_started", newVersion: target.version });
+  const files = await invoke<PreparedFiles>("prepare_update_files", {
+    currentVersion,
+    newVersion: target.version,
+  });
+  if (files.new) void reportTelemetry({ kind: "update_download_completed", newVersion: target.version });
+  return files;
+}
 
-  void reportTelemetry({ kind: "update_download_started", newVersion });
+export interface ApplyResult {
+  ok: boolean;
+  /**
+   * Por qué no se instaló: "not-ready" (falta un instalador),
+   * "permission-denied" (Windows no dio permiso) u otro error.
+   */
+  reason?: string;
+}
+
+// applyUpdate instala la versión preparada. En Windows, si Windows arrancó
+// el instalador, Rust cierra la app y esto no regresa. Si regresa, Tinta
+// sigue abierta (Rust ya volvió a levantar el sidecar).
+// `force` sólo desde el aviso de versión incompatible: instala aunque no
+// esté el instalador de la versión actual.
+export async function applyUpdate(currentVersion: string, opts: { force?: boolean } = {}): Promise<ApplyResult> {
+  const target = offered;
+  if (!target) return { ok: false, reason: "not-ready" };
+  const newVersion = target.version;
+  void reportTelemetry({ kind: "update_apply_started", newVersion });
   try {
-    await update.download();
-    void reportTelemetry({ kind: "update_download_completed", newVersion });
-    void reportTelemetry({ kind: "update_apply_started", newVersion });
-    // El sidecar es un proceso hijo aparte: el updater termina la app con
-    // process::exit (sin RunEvent::Exit) y un sidecar huérfano bloquea su
-    // propio .exe durante el install ("error opening file for writing:
-    // tinta-sidecar.exe"). Apagarlo ANTES de lanzar el instalador.
-    // Best-effort: si falla, seguimos — el hook PREINSTALL del NSIS hace
-    // taskkill como red de seguridad.
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("shutdown_sidecar");
-    } catch {
-      // Sin sidecar vivo (o fuera de Tauri): nada que soltar.
+    const res = await invoke<string>("apply_update", {
+      from: currentVersion,
+      to: newVersion,
+      allowWithoutBackup: !!opts.force,
+    });
+    if (res === "permission-denied") {
+      void reportTelemetry({ kind: "update_apply_failed", newVersion, reason: res });
+      return { ok: false, reason: res };
     }
-    await update.install();
-    void reportTelemetry({ kind: "update_apply_succeeded", newVersion });
-  } catch (e: unknown) {
-    const reason = e instanceof Error ? e.message : String(e);
+    return { ok: true };
+  } catch (e) {
+    const reason = errorText(e);
     void reportTelemetry({ kind: "update_apply_failed", newVersion, reason });
+    if (reason.startsWith("no hay copia del instalador") || reason.startsWith("no está descargada")) {
+      return { ok: false, reason: "not-ready" };
+    }
     return { ok: false, reason };
   }
-  if (restartNow) {
-    const process = await import("@tauri-apps/plugin-process");
-    await process.relaunch();
-  }
-  return { ok: true };
+}
+
+/** Sólo para pruebas: olvida la versión ofrecida. */
+export function resetUpdaterState(): void {
+  offered = null;
 }

@@ -2,49 +2,47 @@ mod boot_guard;
 mod commands;
 mod secure_storage;
 mod sidecar;
+mod update_guard;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
 use tauri::{Manager, RunEvent};
 
 pub struct AppState {
     pub sidecar: Arc<sidecar::SidecarManager>,
+    pub guard: Arc<update_guard::UpdateGuard>,
 }
+
+// Candado de instancia única (ver boot_guard::acquire_instance_lock). Vive
+// lo que vive el proceso; el sistema lo suelta al terminar.
+static INSTANCE_LOCK: OnceLock<std::fs::File> = OnceLock::new();
+// El reinicio propio (relaunch tras un error de instalación) arranca el
+// proceso nuevo antes de que el viejo suelte el candado: se espera un poco.
+const INSTANCE_LOCK_WAIT: Duration = Duration::from_secs(15);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     env_logger::init();
 
-    // Boot guard: incrementamos el counter persistente ANTES de cualquier
-    // operación que pueda crashear. Si el counter venía >= 2, intentamos
-    // rollback al installer previo y salimos para no competir con
-    // msiexec. Sólo en Windows tiene efecto real; macOS dev sigue.
-    let current_version = env!("CARGO_PKG_VERSION");
-    match boot_guard::inspect_and_increment() {
-        boot_guard::BootDecision::Normal { count } => {
-            log::info!("boot_guard: boot #{count} en v{current_version}");
+    // Una sola Tinta a la vez: dos procesos se matan el sidecar entre sí y,
+    // recién actualizado, eso parecería una versión rota.
+    match boot_guard::app_dir().and_then(|dir| boot_guard::acquire_instance_lock(&dir, INSTANCE_LOCK_WAIT)) {
+        Ok(lock) => {
+            let _ = INSTANCE_LOCK.set(lock);
         }
-        boot_guard::BootDecision::NeedsRollback { count } => {
-            // Mejor-esfuerzo. Si la invocación falla, igual seguimos —
-            // pinta al operador un banner via FE más adelante.
-            match boot_guard::rollback(current_version, count) {
-                Ok(true) => {
-                    log::warn!("boot_guard: rollback lanzado, saliendo del proceso actual");
-                    std::process::exit(0);
-                }
-                Ok(false) => {
-                    log::error!(
-                        "boot_guard: sin backup disponible para rollback — la app sigue arrancando degradada"
-                    );
-                }
-                Err(e) => {
-                    log::error!("boot_guard: rollback falló: {e}");
-                }
-            }
+        Err(boot_guard::Error::InstanceLocked) => {
+            log::warn!("Tinta ya está abierta; se cierra esta instancia");
+            return;
         }
+        // Sin candado (permisos, disco): mejor arrancar que dejar al gym sin
+        // sistema.
+        Err(e) => log::warn!("no se pudo tomar el candado de instancia única: {e}"),
     }
 
     let sidecar_manager = Arc::new(sidecar::SidecarManager::new());
     let sidecar_for_event = sidecar_manager.clone();
+    let guard = Arc::new(update_guard::UpdateGuard::new());
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -54,19 +52,19 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState {
             sidecar: sidecar_manager.clone(),
+            guard: guard.clone(),
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            // Boot guard: sólo actúa si hay una versión recién instalada a
+            // prueba. Si hay que regresar a la anterior, el sidecar NO se
+            // levanta (no debe tocar la base que se va a restaurar).
+            if !update_guard::on_boot(&handle, &guard) {
+                return Ok(());
+            }
             let sm = sidecar_manager.clone();
             tauri::async_runtime::spawn(async move {
                 sm.start(handle).await;
-            });
-            // Arma el reset del boot-fail counter: si el binario sigue
-            // vivo 30s después del arranque, lo consideramos boot
-            // exitoso y bajamos el counter a 0. Si crashea antes, el
-            // counter queda en alto y el próximo arranque lo verá.
-            tauri::async_runtime::spawn(async move {
-                boot_guard::arm_reset_timer().await;
             });
             Ok(())
         })
@@ -103,6 +101,11 @@ pub fn run() {
             commands::shutdown_sidecar,
             commands::read_auto_rollback_marker,
             commands::clear_auto_rollback_marker,
+            commands::prepare_update_files,
+            commands::apply_update,
+            commands::update_guard_state,
+            commands::report_app_healthy,
+            commands::get_skipped_update_version,
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");

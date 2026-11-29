@@ -1,0 +1,139 @@
+# «Liberar versión»: pasa una versión del gym piloto a TODOS los gyms.
+#
+# release.yml registra cada versión nueva con rollout 0, así que sólo la
+# reciben los gyms piloto (TINTA_RELEASE_PILOT_GYMS en el cloud). Cuando el
+# piloto ya la usó sin problemas, corre este workflow a mano (Actions →
+# «Liberar versión» → Run workflow) con la versión:
+#   1. Sube rollout_percent en el cloud (POST admin) → el updater se la ofrece
+#      a todos los gyms. Mientras no se corra, los demás siguen recibiendo la
+#      última versión liberada.
+#   2. Con rollout 100, apunta dl.entinta.app/desktop/latest/ a esta versión
+#      (las descargas del landing/dashboard). Es copia dentro del bucket: los
+#      bytes son los mismos que firmó el release.
+#
+# Para detener una versión liberada que salió mal: corre este workflow con
+# rollout 0 (vuelve a ser sólo piloto; /latest/ no se toca, súbelo a mano a
+# la versión anterior si hace falta — ver docs/release.md).
+#
+# Secrets: los mismos de release.yml (TINTA_CLOUD_URL, RELEASES_ADMIN_TOKEN,
+# R2_ENDPOINT, R2_BUCKET, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY).
+
+name: Liberar versión
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versión a liberar (ej. 1.2.11)."
+        required: true
+      rollout:
+        description: "rollout_percent (100 = todos los gyms; 0 = regresar a sólo piloto)."
+        required: false
+        default: "100"
+
+concurrency:
+  group: promote-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validar entrada
+        id: input
+        env:
+          VERSION_IN: ${{ inputs.version }}
+          ROLLOUT_IN: ${{ inputs.rollout }}
+        run: |
+          set -euo pipefail
+          VERSION="${VERSION_IN#v}"
+          ROLLOUT="${ROLLOUT_IN:-100}"
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Versión inválida: '${VERSION_IN}' (ej. 1.2.11)."
+            exit 1
+          fi
+          if ! [[ "${ROLLOUT}" =~ ^[0-9]+$ ]] || [ "${ROLLOUT}" -gt 100 ]; then
+            echo "::error::rollout inválido: '${ROLLOUT_IN}' (0-100)."
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "rollout=${ROLLOUT}" >> "$GITHUB_OUTPUT"
+
+      - name: Subir rollout en el cloud
+        env:
+          ADMIN_TOKEN: ${{ secrets.RELEASES_ADMIN_TOKEN }}
+          CLOUD_URL: ${{ secrets.TINTA_CLOUD_URL }}
+          VERSION: ${{ steps.input.outputs.version }}
+          ROLLOUT: ${{ steps.input.outputs.rollout }}
+        run: |
+          set -uo pipefail
+          if [ -z "${ADMIN_TOKEN}" ] || [ -z "${CLOUD_URL}" ]; then
+            echo "::error::Faltan RELEASES_ADMIN_TOKEN o TINTA_CLOUD_URL."
+            exit 1
+          fi
+          PAYLOAD=$(jq -n --argjson rollout "${ROLLOUT}" '{rollout_percent: $rollout, channel: "stable"}')
+          HTTP=$(curl -sS -o /tmp/promote_body.json -w '%{http_code}' \
+            -X POST "${CLOUD_URL}/api/v1/admin/releases/${VERSION}/rollout" \
+            -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD}") || HTTP="000"
+          BODY=$(cat /tmp/promote_body.json 2>/dev/null || true)
+          case "${HTTP}" in
+            200)
+              echo "✓ v${VERSION} ahora con rollout ${ROLLOUT}." ;;
+            404)
+              echo "::error::v${VERSION} no está registrada en el cloud (¿falló el registro del release?): ${BODY}"
+              exit 1 ;;
+            400|401|503)
+              echo "::error::Rechazado (HTTP ${HTTP}): ${BODY}"
+              echo "  400=rollout inválido · 401=RELEASES_ADMIN_TOKEN no coincide con el del cloud · 503=token vacío en el cloud."
+              exit 1 ;;
+            *)
+              echo "::error::El cloud respondió HTTP ${HTTP}: ${BODY}"
+              exit 1 ;;
+          esac
+
+      - name: Apuntar /latest/ a esta versión
+        if: ${{ steps.input.outputs.rollout == '100' }}
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          VERSION: ${{ steps.input.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${R2_ENDPOINT}" ] || [ -z "${R2_BUCKET}" ] || [ -z "${R2_ACCESS_KEY_ID}" ]; then
+            echo "::warning::Faltan secrets R2_*: el cloud ya la ofrece a todos, pero /latest/ quedó en la versión anterior."
+            exit 0
+          fi
+          mkdir -p ~/.aws
+          cat > ~/.aws/credentials <<CREDS
+          [r2]
+          aws_access_key_id = ${R2_ACCESS_KEY_ID}
+          aws_secret_access_key = ${R2_SECRET_ACCESS_KEY}
+          CREDS
+          chmod 600 ~/.aws/credentials
+          R2=(--endpoint-url "${R2_ENDPOINT}" --profile r2 --region auto)
+          SHORT="public, max-age=300"
+
+          promote() {
+            local name="$1" content_type="$2"
+            local src="desktop/v${VERSION}/${name}" dst="desktop/latest/${name}"
+            if ! aws s3api head-object --bucket "${R2_BUCKET}" --key "${src}" "${R2[@]}" >/dev/null 2>&1; then
+              echo "  ⊘ no existe ${src} (se deja /latest/ como estaba)"
+              return 0
+            fi
+            echo "  → ${src} → ${dst}"
+            aws s3 cp "s3://${R2_BUCKET}/${src}" "s3://${R2_BUCKET}/${dst}" "${R2[@]}" \
+              --metadata-directive REPLACE --cache-control "${SHORT}" \
+              --content-type "${content_type}" --only-show-errors
+          }
+
+          promote "Tinta-Setup.exe" "application/octet-stream"
+          promote "Tinta.msi" "application/x-msi"
+          promote "Tinta-arm64.dmg" "application/x-apple-diskimage"
+          promote "Tinta-x64.dmg" "application/x-apple-diskimage"
+          echo "✓ https://dl.entinta.app/desktop/latest/Tinta-Setup.exe → v${VERSION}"
