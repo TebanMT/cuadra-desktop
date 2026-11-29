@@ -26,6 +26,7 @@ import {
   XCircle,
   ShieldCheck,
   Search as SearchIcon,
+  Printer,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -72,7 +73,10 @@ import { PaymentModal } from "@/components/billing/PaymentModal";
 import { PlanChangeModal } from "@/components/billing/PlanChangeModal";
 import { SettleBalanceModal } from "@/components/billing/SettleBalanceModal";
 import { ReceiptViewer } from "@/components/billing/ReceiptViewer";
-import type { RegisterMembershipPaymentResponse } from "@/hooks/useBilling";
+import { autoPrintMembershipReceipt, usePrintReceipt, type MembershipReceiptNotice } from "@/hooks/useReceiptPrint";
+import { printing as pt } from "@/strings/printing";
+import { MemberMessages } from "@/components/members/MemberMessages";
+import { memberMessages as mt } from "@/strings/memberMessages";
 import { PaymentHistory } from "@/components/billing/PaymentHistory";
 
 // MemberDetailPage — versión ruta de lo que antes era MemberDetailSheet.
@@ -95,12 +99,19 @@ export default function MemberDetailPage() {
   const readOnly = useAuthStore(s => s.readOnly);
   // Deactivating a member needs "member_status"; reactivating is always allowed.
   const canDeactivate = usePermission("member_status");
-  const [lastReceipt, setLastReceipt] = useState<RegisterMembershipPaymentResponse | null>(null);
+  const [lastReceipt, setLastReceipt] = useState<MembershipReceiptNotice | null>(null);
   const [receiptId, setReceiptId] = useState<string | null>(null);
   useEffect(() => {
     setLastReceipt(location.state?.paymentReceipt ?? null);
     setReceiptId(null);
   }, [memberId, location.state]);
+  // Ticket en papel al cobrar inscripción/renovación (si esta PC lo tiene
+  // activado en Ajustes → Impresión). Cubre el cobro hecho aquí y el que
+  // llega desde Cobros por location.state; se imprime una sola vez por cobro.
+  useEffect(() => {
+    autoPrintMembershipReceipt(lastReceipt?.payment_id);
+  }, [lastReceipt?.payment_id]);
+  const ticketPrinter = usePrintReceipt();
   const history = usePaymentHistory(memberId, {});
 
   const [editOpen, setEditOpen] = useState(false);
@@ -419,8 +430,17 @@ export default function MemberDetailPage() {
 
         {member.status !== "active" && <p className="text-sm text-muted-foreground">{t.detail.inactiveNote}</p>}
         {lastReceipt && <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-success/30 bg-success-soft p-4 text-success-text">
-          <p><strong>Cobro registrado · {fmtMoney(lastReceipt.paid)}</strong><br />Comprobante {lastReceipt.folio} · Vigencia hasta {fmtDate(lastReceipt.new_expiry)}</p>
-          <Button variant="outline" onClick={event => { event.currentTarget.focus(); setReceiptId(lastReceipt.payment_id); }}>Ver comprobante</Button>
+          <p>
+            <strong>Cobro registrado{lastReceipt.paid != null ? ` · ${fmtMoney(lastReceipt.paid)}` : ""}</strong><br />
+            {[lastReceipt.folio && `Comprobante ${lastReceipt.folio}`, lastReceipt.new_expiry && `Vigencia hasta ${fmtDate(lastReceipt.new_expiry)}`].filter(Boolean).join(" · ")}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" onClick={() => void ticketPrinter.print(lastReceipt.payment_id)} disabled={ticketPrinter.isPrinting}>
+              {ticketPrinter.isPrinting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Printer className="h-4 w-4" />}
+              {pt.printTicket}
+            </Button>
+            <Button variant="outline" onClick={event => { event.currentTarget.focus(); setReceiptId(lastReceipt.payment_id); }}>Ver comprobante</Button>
+          </div>
         </div>}
         {/* Membresía: la insignia de vigencia contesta «¿puede pasar?»; la
             línea de fecha da el dato exacto sin repetir el plazo. */}
@@ -565,6 +585,7 @@ export default function MemberDetailPage() {
           <TabsList>
             <TabsTrigger value="payments">{t.detail.tabs.payments}</TabsTrigger>
             <TabsTrigger value="attendance">{t.detail.tabs.attendance}</TabsTrigger>
+            <TabsTrigger value="messages">{mt.tab}</TabsTrigger>
             <TabsTrigger value="notes">{t.detail.tabs.notes}</TabsTrigger>
           </TabsList>
           <TabsContent value="payments" className="py-3">
@@ -572,6 +593,9 @@ export default function MemberDetailPage() {
           </TabsContent>
           <TabsContent value="attendance" className="py-3">
             <AttendanceHistory memberId={member.id} />
+          </TabsContent>
+          <TabsContent value="messages" className="py-3">
+            <MemberMessages memberId={member.id} hasPhone={!!member.phone?.trim()} />
           </TabsContent>
           <TabsContent value="notes" className="text-sm py-3">
             {member.notes ? (

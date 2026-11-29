@@ -35,6 +35,7 @@ import {
 import { useSetupStatus } from "@/hooks/useSetupStatus";
 import { useRefreshIdentity } from "@/hooks/useAuth";
 import { canAccessPlusFeatures } from "@/hooks/useSubscription";
+import { GymLogoField } from "@/components/settings/GymLogoField";
 import { ApiError } from "@/lib/api";
 import { useAuthStore } from "@/stores/useAuthStore";
 import { settings as t, timezoneName } from "@/strings/settings";
@@ -60,7 +61,6 @@ interface FormState {
   legal_name: string;
   postal_code: string;
   tax_regime: string;
-  logo_url: string;
   primary_color: string;
   secondary_color: string;
   open_time: string;
@@ -132,7 +132,6 @@ export default function GymProfilePage() {
         legal_name: p.legal_name ?? "",
         postal_code: p.postal_code ?? "",
         tax_regime: p.tax_regime ?? "",
-        logo_url: p.logo_url ?? "",
         primary_color: p.primary_color ?? "",
         secondary_color: p.secondary_color ?? "",
         open_time: p.open_time ?? "",
@@ -213,7 +212,6 @@ export default function GymProfilePage() {
       legal_name: form.legal_name.trim() || null,
       postal_code: form.postal_code.trim() || null,
       tax_regime: form.tax_regime || null,
-      logo_url: form.logo_url || null,
       primary_color: form.primary_color || null,
       secondary_color: form.secondary_color || null,
       open_time: form.open_time || null,
@@ -432,13 +430,10 @@ export default function GymProfilePage() {
             </summary>
             <CardContent className="pt-0 pb-5 space-y-4">
               <div className="grid gap-4 md:grid-cols-2">
+                {/* El logo se sube aparte (no viaja en el PATCH): lo
+                    publica el cloud y vuelve por sync. Ver GymLogoField. */}
                 <Field label={t.gymProfile.fields.logo}>
-                  <Input
-                    value={form.logo_url}
-                    onChange={(e) => update_("logo_url", e.target.value)}
-                    placeholder="https://…"
-                  />
-                  <p className="text-xs text-muted-foreground mt-1">{t.gymProfile.help.logo}</p>
+                  <GymLogoField canEdit={canEdit} />
                 </Field>
                 <div className="grid grid-cols-2 gap-4">
                   <Field label={t.gymProfile.fields.primaryColor}>

@@ -23,6 +23,7 @@ import ProfilePage from "@/pages/profile/ProfilePage";
 import SettingsIndex from "@/pages/settings/SettingsIndex";
 import HelpPage from "@/pages/help/HelpPage";
 import AboutTintaPage from "@/pages/settings/AboutTintaPage";
+import PrintingPage from "@/pages/settings/PrintingPage";
 import SubscriptionPage from "@/pages/settings/SubscriptionPage";
 import MembershipTypesPage from "@/pages/settings/MembershipTypes";
 import PricingPage from "@/pages/public/PricingPage";
@@ -117,6 +118,9 @@ export const router = createBrowserRouter([
           { path: "reports/cash-close", element: <CashClosePage /> },
           { path: "settings", element: <SettingsIndex /> },
           { path: "settings/about", element: <AboutTintaPage /> },
+          // Impresión: preferencias de ESTA PC (papel, auto-impresión). La
+          // usa quien está en el mostrador, dueño u operador.
+          { path: "settings/impresion", element: <PrintingPage /> },
           { path: "settings/gym", element: <GymProfilePage /> },
           { path: "settings/membership-types", element: <MembershipTypesPage /> },
           // Owner-only: páginas administrativas que un operador no debe abrir

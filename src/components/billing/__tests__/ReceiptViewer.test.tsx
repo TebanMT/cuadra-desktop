@@ -7,6 +7,25 @@ import { api } from "@/lib/api";
 import { renderWithProviders } from "@/test/utils";
 import { ReceiptViewer } from "../ReceiptViewer";
 
+const { printTicketHtml } = vi.hoisted(() => ({ printTicketHtml: vi.fn(async () => {}) }));
+vi.mock("@/lib/receiptTicket", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/receiptTicket")>("@/lib/receiptTicket");
+  return { ...actual, printTicketHtml };
+});
+
+const receiptView = {
+  payment_id: "pay-1",
+  kind: "membership_renewal",
+  title: "Comprobante de renovación",
+  gym: { name: "Gym Fuerza", has_logo: false },
+  folio: "MEM-000087",
+  date: "27 nov 2026",
+  membership: { plan_name: "Mensualidad", start_date: "27 nov 2026", expiry_date: "27 dic 2026" },
+  lines: [{ label: "Mensualidad", value: "$500.00" }],
+  totals: [{ label: "Total", value: "$500.00", emphasis: true }],
+  footer: ["Este no es un comprobante fiscal."],
+};
+
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
   return {
@@ -36,7 +55,22 @@ describe("ReceiptViewer", () => {
     }
   });
 
-  it("renderiza un iframe con el blob URL del PDF", async () => {
+  it("muestra la vista previa del ticket que se imprime y lo manda al diálogo de impresión", async () => {
+    vi.mocked(api.get).mockResolvedValue(receiptView);
+    renderWithProviders(
+      <ReceiptViewer paymentId="pay-1" folio="MEM-000087" open onOpenChange={() => {}} />
+    );
+    const preview = await screen.findByTitle("Vista previa del ticket MEM-000087");
+    expect(preview.getAttribute("srcdoc")).toContain("Comprobante de renovación");
+    expect(preview.getAttribute("srcdoc")).toContain("27 dic 2026");
+
+    await userEvent.click(screen.getByRole("button", { name: /imprimir/i }));
+    await waitFor(() => expect(printTicketHtml).toHaveBeenCalledWith(expect.stringContaining("MEM-000087"), "80mm"));
+    expect(api.get).toHaveBeenCalledWith("/api/v1/payments/pay-1/receipt");
+  });
+
+  it("si no hay vista del comprobante, cae al PDF", async () => {
+    vi.mocked(api.get).mockRejectedValue(new Error("404"));
     renderWithProviders(
       <ReceiptViewer paymentId="pay-1" folio="MEM-000087" open onOpenChange={() => {}} />
     );
