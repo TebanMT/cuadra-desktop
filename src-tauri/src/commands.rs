@@ -222,9 +222,118 @@ pub async fn shutdown_sidecar(state: State<'_, AppState>) -> Result<(), String> 
     Ok(())
 }
 
-// Lee el marker de auto-rollback (ADR-005 §2.5). El FE lo consulta al
-// boot para mostrar un banner si la corrida anterior crasheó dos veces y
-// disparamos rollback. Sin marker → None.
+// ---------------------------------------------------------------------------
+// Actualización segura (ver boot_guard.rs)
+// ---------------------------------------------------------------------------
+
+// Base del cloud (https://api.entinta.app) sacada del endpoint del updater
+// en tauri.conf.json, para no duplicar la URL en otro lado.
+fn cloud_base(app: &AppHandle) -> Result<String, String> {
+    let endpoint = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|u| u.get("endpoints"))
+        .and_then(|e| e.get(0))
+        .and_then(|e| e.as_str())
+        .ok_or_else(|| "sin endpoint del updater en tauri.conf.json".to_string())?;
+    let idx = endpoint
+        .find("/api/v1/")
+        .ok_or_else(|| format!("endpoint del updater inesperado: {endpoint}"))?;
+    Ok(endpoint[..idx].to_string())
+}
+
+// Baja el instalador de la versión INSTALADA (la que queda si la nueva no
+// arranca) desde el manifest de esa versión en el cloud, verificando la
+// firma ed25519 con el mismo pubkey del updater, y lo guarda en backups/.
+// El FE lo pide en segundo plano en cuanto detecta una versión nueva; el
+// botón «Actualizar ahora» no aparece hasta que esto termina. Fuera de
+// Windows no hay instalador que guardar (dev en macOS): devuelve true.
+#[tauri::command]
+pub async fn prefetch_rollback_installer(app: AppHandle, current_version: String) -> Result<bool, String> {
+    if !cfg!(target_os = "windows") {
+        return Ok(true);
+    }
+    use tauri_plugin_updater::UpdaterExt;
+    let dir = boot_guard::app_dir().map_err(|e| e.to_string())?;
+    if boot_guard::has_installer_backup(&dir, &current_version) {
+        return Ok(true);
+    }
+    let url = format!(
+        "{}/api/v1/releases/version/windows/{}",
+        cloud_base(&app)?,
+        current_version
+    );
+    let url = url.parse().map_err(|e| format!("url inválida {url}: {e}"))?;
+    let updater = app
+        .updater_builder()
+        .endpoints(vec![url])
+        .map_err(|e| e.to_string())?
+        // El manifest es de la MISMA versión instalada: aceptarlo aunque no
+        // sea "más nueva". Sólo se usa para bajar y verificar el archivo.
+        .version_comparator(|_, _| true)
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let Some(release) = updater.check().await.map_err(|e| e.to_string())? else {
+        log::warn!("update: el cloud no tiene el instalador de {current_version}");
+        return Ok(false);
+    };
+    // download() verifica la firma contra el pubkey embebido antes de
+    // devolver los bytes: un instalador alterado nunca llega a disco.
+    let bytes = release
+        .download(|_, _| {}, || {})
+        .await
+        .map_err(|e| e.to_string())?;
+    let path = boot_guard::store_installer_backup(&dir, &current_version, &bytes)
+        .map_err(|e| e.to_string())?;
+    log::info!("update: instalador de respaldo guardado en {}", path.display());
+    Ok(true)
+}
+
+// Último paso antes de que el FE llame install(): apaga el sidecar (la
+// copia de la base tiene que ser consistente y el instalador necesita
+// soltar tinta-sidecar.exe), copia la base y deja la versión nueva "a
+// prueba". En Windows exige el instalador de respaldo: sin él no hay a
+// dónde regresar, así que no se instala.
+#[tauri::command]
+pub async fn prepare_update(state: State<'_, AppState>, from: String, to: String) -> Result<(), String> {
+    let dir = boot_guard::app_dir().map_err(|e| e.to_string())?;
+    let require_installer = cfg!(target_os = "windows");
+    if require_installer && !boot_guard::has_installer_backup(&dir, &from) {
+        return Err(format!("no hay copia del instalador de la versión {from}"));
+    }
+    state.sidecar.shutdown().await;
+    boot_guard::prepare(&dir, &from, &to, require_installer)
+        .map(|p| {
+            log::info!(
+                "update: {} → {} preparada (copia de la base: {})",
+                p.from,
+                p.to,
+                p.db_backup
+            );
+        })
+        .map_err(|e| e.to_string())
+}
+
+// install() falló antes de lanzar el instalador: no queda nada a prueba.
+#[tauri::command]
+pub fn cancel_prepared_update() {
+    if let Ok(dir) = boot_guard::app_dir() {
+        boot_guard::cancel_prepared(&dir);
+    }
+}
+
+// Versión que se regresó por no arrancar: el FE no la vuelve a ofrecer.
+#[tauri::command]
+pub fn get_skipped_update_version() -> Option<String> {
+    boot_guard::skipped_version(&boot_guard::app_dir().ok()?)
+}
+
+// Lee el marker de vuelta atrás. El FE lo consulta al arrancar para avisar
+// que se regresó a la versión anterior porque la nueva no arrancó. Sin
+// marker → None.
 #[tauri::command]
 pub fn read_auto_rollback_marker() -> Option<boot_guard::RollbackMarker> {
     boot_guard::read_marker()

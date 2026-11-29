@@ -4,7 +4,10 @@ mod secure_storage;
 mod sidecar;
 
 use std::sync::Arc;
-use tauri::{Manager, RunEvent};
+use std::path::PathBuf;
+
+use tauri::{AppHandle, Listener, Manager, RunEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 pub struct AppState {
     pub sidecar: Arc<sidecar::SidecarManager>,
@@ -14,34 +17,15 @@ pub struct AppState {
 pub fn run() {
     env_logger::init();
 
-    // Boot guard: incrementamos el counter persistente ANTES de cualquier
-    // operación que pueda crashear. Si el counter venía >= 2, intentamos
-    // rollback al installer previo y salimos para no competir con
-    // msiexec. Sólo en Windows tiene efecto real; macOS dev sigue.
+    // Boot guard (ver boot_guard.rs): sólo actúa si hay una versión recién
+    // instalada a prueba. Un arranque normal no cuenta nada ni toca nada.
     let current_version = env!("CARGO_PKG_VERSION");
-    match boot_guard::inspect_and_increment() {
-        boot_guard::BootDecision::Normal { count } => {
-            log::info!("boot_guard: boot #{count} en v{current_version}");
-        }
-        boot_guard::BootDecision::NeedsRollback { count } => {
-            // Mejor-esfuerzo. Si la invocación falla, igual seguimos —
-            // pinta al operador un banner via FE más adelante.
-            match boot_guard::rollback(current_version, count) {
-                Ok(true) => {
-                    log::warn!("boot_guard: rollback lanzado, saliendo del proceso actual");
-                    std::process::exit(0);
-                }
-                Ok(false) => {
-                    log::error!(
-                        "boot_guard: sin backup disponible para rollback — la app sigue arrancando degradada"
-                    );
-                }
-                Err(e) => {
-                    log::error!("boot_guard: rollback falló: {e}");
-                }
-            }
-        }
-    }
+    let guard_dir = boot_guard::app_dir().ok();
+    let decision = guard_dir
+        .as_deref()
+        .map(|dir| boot_guard::decide_boot(dir, current_version))
+        .unwrap_or(boot_guard::BootDecision::Normal);
+    log::info!("boot_guard: v{current_version} → {decision:?}");
 
     let sidecar_manager = Arc::new(sidecar::SidecarManager::new());
     let sidecar_for_event = sidecar_manager.clone();
@@ -57,16 +41,22 @@ pub fn run() {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
+            match (decision, guard_dir) {
+                (boot_guard::BootDecision::Rollback(pending), Some(dir)) => {
+                    // La versión nueva no se confirmó en varios arranques: NO
+                    // se levanta el sidecar (no debe tocar la base que se va
+                    // a restaurar). Se avisa y se regresa a la anterior.
+                    std::thread::spawn(move || run_rollback(&handle, &dir, &pending));
+                    return Ok(());
+                }
+                (boot_guard::BootDecision::Probation(_), Some(dir)) => {
+                    arm_probation(&handle, dir);
+                }
+                _ => {}
+            }
             let sm = sidecar_manager.clone();
             tauri::async_runtime::spawn(async move {
                 sm.start(handle).await;
-            });
-            // Arma el reset del boot-fail counter: si el binario sigue
-            // vivo 30s después del arranque, lo consideramos boot
-            // exitoso y bajamos el counter a 0. Si crashea antes, el
-            // counter queda en alto y el próximo arranque lo verá.
-            tauri::async_runtime::spawn(async move {
-                boot_guard::arm_reset_timer().await;
             });
             Ok(())
         })
@@ -103,6 +93,10 @@ pub fn run() {
             commands::shutdown_sidecar,
             commands::read_auto_rollback_marker,
             commands::clear_auto_rollback_marker,
+            commands::prefetch_rollback_installer,
+            commands::prepare_update,
+            commands::cancel_prepared_update,
+            commands::get_skipped_update_version,
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -121,4 +115,80 @@ pub fn run() {
             });
         }
     });
+}
+
+// Versión recién instalada a prueba: se confirma cuando el sidecar avisa
+// que ya migró la base y escucha, y la app sigue viva unos segundos. Si el
+// sidecar se rinde (sidecar_failed) mientras sigue a prueba, se regresa a
+// la versión anterior sin esperar otro arranque.
+fn arm_probation(app: &AppHandle, dir: PathBuf) {
+    let confirm_dir = dir.clone();
+    app.once("sidecar_ready", move |_| {
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(
+                boot_guard::CONFIRM_AFTER_READY_SECS,
+            ))
+            .await;
+            boot_guard::confirm_update(&confirm_dir);
+            log::info!("boot_guard: versión nueva confirmada");
+        });
+    });
+    let handle = app.clone();
+    app.once("sidecar_failed", move |_| {
+        if let Some(pending) = boot_guard::pending_update(&dir) {
+            std::thread::spawn(move || run_rollback(&handle, &dir, &pending));
+        }
+    });
+}
+
+// Avisa al operador (diálogo nativo: la ventana puede no tener nada que
+// mostrar) y regresa a la versión anterior. Corre en un hilo propio porque
+// el diálogo bloquea.
+fn run_rollback(app: &AppHandle, dir: &std::path::Path, pending: &boot_guard::PendingUpdate) {
+    let state: tauri::State<AppState> = app.state();
+    let sm = state.sidecar.clone();
+    tauri::async_runtime::block_on(async move { sm.shutdown().await });
+
+    let can_launch = pending
+        .installer
+        .as_deref()
+        .map(|p| std::path::Path::new(p).exists())
+        .unwrap_or(false);
+    let text = if can_launch {
+        format!(
+            "La versión nueva de Tinta ({}) no arrancó bien. Vamos a regresar a la versión {}, \
+             que sí funcionaba. Tus datos quedan como estaban antes de actualizar.\n\n\
+             Windows te va a pedir permiso: dale «Sí». Tarda un minuto y Tinta se vuelve a abrir sola.",
+            pending.to, pending.from
+        )
+    } else {
+        format!(
+            "La versión nueva de Tinta ({}) no arrancó bien y no encontramos la copia de la versión {} \
+             para regresar. Llama a soporte de Tinta.",
+            pending.to, pending.from
+        )
+    };
+    app.dialog()
+        .message(text)
+        .title("Tinta")
+        .kind(if can_launch {
+            MessageDialogKind::Warning
+        } else {
+            MessageDialogKind::Error
+        })
+        .blocking_show();
+
+    match boot_guard::rollback_with(dir, pending, boot_guard::launch_installer) {
+        // El instalador de la versión anterior ya corre: salir para soltar
+        // los archivos que va a reemplazar.
+        boot_guard::RollbackOutcome::Launched => std::process::exit(0),
+        // Windows no lo lanzó (le dieron «No» al permiso). Cerrar en vez de
+        // reiniciar: reiniciar volvería a preguntar en bucle. Al volver a
+        // abrir Tinta se reintenta.
+        boot_guard::RollbackOutcome::LaunchFailed => std::process::exit(0),
+        boot_guard::RollbackOutcome::NoInstaller => {
+            log::error!("boot_guard: vuelta atrás sin instalador; se reinicia la app");
+            app.restart();
+        }
+    }
 }

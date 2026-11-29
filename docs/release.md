@@ -73,6 +73,31 @@ cloud automáticamente:
   - En el cloud (`.env` del VPS): `RELEASES_ADMIN_TOKEN=<mismo hex>`. El
     server lo lee al boot y deshabilita el endpoint si está vacío.
 
+### 1.4 Gyms piloto (cloud)
+
+Las versiones nuevas se registran con `rollout_percent = 0`: sólo las
+reciben los gyms piloto. Se configuran en el `.env` del cloud
+(`tinta-server.env`), separados por coma:
+
+```bash
+TINTA_RELEASE_PILOT_GYMS=<gym_id del gym piloto>[,<otro gym_id>]
+```
+
+Reiniciar el server después de cambiarlo. Vacío = nadie es piloto: una
+versión nueva no le llega a nadie hasta liberarla (§2.4).
+
+El desktop manda `X-Tinta-Gym-ID` al buscar actualizaciones desde la
+versión que trae la actualización segura (28-nov-2026). Las versiones
+anteriores (≤ 1.2.10) no lo mandan: para el cloud no son piloto y tampoco
+instalan solas, así que esa primera versión se instala **una vez a mano**:
+
+- Gym piloto: `https://dl.entinta.app/desktop/vX.Y.Z/Tinta-Setup.exe`
+  (con rollout 0 no aparece en Ajustes → Sobre Tinta).
+- Demás gyms, después de liberarla (§2.4): Ajustes → Sobre Tinta →
+  Instalar ahora, o el enlace de `latest/`.
+
+De ahí en adelante cada gym la recibe con el aviso de §5.
+
 ---
 
 ## 2. Cortar un release
@@ -99,98 +124,88 @@ git push origin main vX.Y.Z
 
 El tag dispara `release.yml`. Tarda ~15-20 min. Resultado:
 
-1. **GitHub Releases** → `vX.Y.Z` con `.msi`, `.exe (NSIS)` y sus `.sig`
-   adjuntos.
-2. **Cloud manifest** → fila nueva en `releases` con `rollout_percent=5`.
-3. **macOS internal** → DMG arm64 + x86_64 en artifacts del workflow.
-   NO van al manifest público (ADR §3.2).
+1. **R2** → `dl.entinta.app/desktop/vX.Y.Z/` con `Tinta-Setup.exe` (NSIS,
+   el del updater), `Tinta.msi` y los DMG de macOS. `desktop/latest/` **no
+   se mueve** todavía.
+2. **Cloud manifest** → fila nueva en `releases` (`target_platform =
+   windows`) con `rollout_percent = 0`: sólo los gyms piloto la ven.
+3. **GitHub Releases** → `vX.Y.Z` como respaldo interno.
 
-### 2.3 Subir el rollout
+### 2.3 Gym piloto
 
-`release.yml` deja el release en 5% el día 0. Tienes que bumpear el % a
-mano según las métricas (ADR §2.4):
+En el gym piloto, Tinta la encuentra sola (al abrir y cada 6 h), la
+descarga en segundo plano y muestra arriba «Hay una versión nueva de
+Tinta». Se instala con «Actualizar ahora» → «Sí» de Windows (§5). Usarla
+normal al menos un día de operación completo: check-ins, cobros, corte de
+caja, sync.
 
-```sql
--- Día +1 (si métricas OK): 25%
-UPDATE releases SET rollout_percent = 25
-WHERE version = 'X.Y.Z' AND target_platform = 'x86_64-pc-windows-msvc';
+### 2.4 Liberar a todos
 
--- Día +3 (si métricas OK): 100%
-UPDATE releases SET rollout_percent = 100
-WHERE version = 'X.Y.Z' AND target_platform = 'x86_64-pc-windows-msvc';
-```
+Cuando el piloto está bien: GitHub → Actions → **Liberar versión** → Run
+workflow → versión `X.Y.Z` (rollout `100`). El workflow:
 
-Métricas a mirar antes de bumpear:
+1. Sube `rollout_percent` a 100 en el cloud → el resto de los gyms la
+   recibe en su próxima búsqueda (≤ 6 h, o al abrir Tinta).
+2. Copia `desktop/vX.Y.Z/*` a `desktop/latest/*` (descargas del
+   landing/dashboard).
+
+Mientras no se libere, los demás gyms siguen recibiendo la última versión
+liberada (el cloud ofrece a cada gym la más nueva que le toca).
+
+Un rollout parcial (ej. 25) también funciona: el cloud reparte por hash
+del `gym_id`, pero `latest/` sólo se mueve con 100.
+
+Métricas a mirar antes de liberar:
 
 - `sync_*_total` en `/_internal/metrics` del cloud — no debe haber spike
   de `rejected_*`.
-- Logs del cloud: ningún cliente nuevo reportando `migration_failed` en
-  `/api/v1/telemetry/update-event`.
+- Logs del cloud: `/api/v1/telemetry/update-event` sin `update_apply_failed`
+  ni `auto_rollback` del piloto.
+
+### 2.5 Hotfix urgente
+
+Actions → **Release** → Run workflow con `rollout = 100`: registra la
+versión ya liberada y mueve `latest/` en la misma corrida.
 
 ---
 
 ## 3. Si algo falla
 
-### 3.1 Pausar el rollout
+### 3.1 Detener una versión
 
-```sql
-UPDATE releases SET rollout_percent = 0
-WHERE version = 'X.Y.Z' AND target_platform = 'x86_64-pc-windows-msvc';
-```
+Actions → **Liberar versión** con la versión y `rollout = 0`: vuelve a ser
+sólo piloto y los gyms que todavía no la instalaron dejan de recibirla.
+`latest/` no se toca; si ya apuntaba a la versión mala, súbelo a mano a la
+anterior (copia `desktop/vX.Y.W/*` → `desktop/latest/*` en R2).
 
-Nuevos clientes dejan de recibir la versión. Los que ya la aplicaron
-NO se revierten — para eso, ver §3.3.
+El cloud **nunca ofrece una versión más vieja** que la instalada (compara
+SemVer), así que «re-publicar la anterior» ya no baja a nadie. Para los
+gyms que ya instalaron la mala, el arreglo es una versión nueva (X.Y.Z+1)
+con el fix, por §2.5 si es urgente.
 
-### 3.2 Registrar manualmente (si el POST automático falló)
+### 3.2 La versión nueva no arranca en un gym
+
+Eso lo resuelve el desktop solo (§5): restaura la copia de la base, vuelve
+a instalar la versión anterior y no vuelve a ofrecer la que falló. El gym
+ve «Tinta regresó a la versión anterior» y llega `auto_rollback` a la
+telemetry.
+
+### 3.3 Registrar manualmente (si el POST automático falló)
 
 Si el job `publish` perdió el POST al cloud, los binarios igual están en
-GitHub Releases. Para registrar manualmente:
+R2. Registrar con el mismo endpoint que usa el pipeline:
 
-```sql
--- Sacar la signature del .sig adjunto al release:
---   curl -sL https://github.com/OWNER/REPO/releases/download/vX.Y.Z/Tinta_X.Y.Z_x64_en-US.msi.sig
-INSERT INTO releases (
-    version, target_platform, channel, url,
-    signature_ed25519, notes, rollout_percent, force_immediate
-) VALUES (
-    'X.Y.Z',
-    'x86_64-pc-windows-msvc',
-    'stable',
-    'https://github.com/OWNER/REPO/releases/download/vX.Y.Z/Tinta_X.Y.Z_x64_en-US.msi',
-    '<contenido del .sig>',
-    'Tinta X.Y.Z',
-    5,
-    FALSE
-);
+```bash
+# El .sig es el del NSIS (artifact de la corrida o GitHub Release).
+jq -n --arg sig "$(cat Tinta_X.Y.Z_x64-setup.exe.sig)" '{
+  version: "X.Y.Z", target_platform: "windows", channel: "stable",
+  url: "https://dl.entinta.app/desktop/vX.Y.Z/Tinta-Setup.exe",
+  signature_ed25519: $sig, notes: "Tinta X.Y.Z. Mejoras y correcciones.",
+  rollout_percent: 0, force_immediate: false
+}' | curl -sS -X POST "$TINTA_CLOUD_URL/api/v1/admin/releases" \
+  -H "Authorization: Bearer $RELEASES_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" -d @-
 ```
-
-### 3.3 Forzar rollback de un cliente específico
-
-Hot-fix manual desde el cloud (no automatizado todavía). El operador
-reporta vía soporte → publicas la versión anterior como fila nueva con un
-timestamp más reciente. El próximo check del updater verá la "última"
-como la N-1 y descenderá.
-
-```sql
--- Re-publicar la versión anterior con pub_date más nuevo para que sea la
--- "última" desde la perspectiva del updater.
-INSERT INTO releases (
-    version, target_platform, channel, url,
-    signature_ed25519, notes, rollout_percent
-) VALUES (
-    'X.Y.W',  -- versión vieja conocida-buena
-    'x86_64-pc-windows-msvc',
-    'stable',
-    '<url del .msi de X.Y.W>',
-    '<signature de X.Y.W>',
-    'Rollback de X.Y.Z',
-    100
-);
-```
-
-Esto cubre el caso "release N+1 roto, volver a N". Limitación: si N+1
-metió una migración destructiva (no debería — pattern N+5 del ADR §6),
-los datos no se recuperan.
 
 ---
 
@@ -205,3 +220,36 @@ los datos no se recuperan.
 
 Schema migrations llevan su propia numeración (ADR-002 §5). Un MAJOR
 puede o no traer migración; un PATCH normalmente no.
+
+---
+
+## 5. Cómo se actualiza Tinta en el gym
+
+Desde la actualización segura (28-nov-2026):
+
+1. **Buscar.** Al abrir y cada 6 h, con el `gym_id` (piloto primero).
+2. **Preparar en segundo plano.** Descarga la versión nueva (firma
+   ed25519 verificada) y guarda el instalador verificado de la versión
+   **actual** en `%APPDATA%/app.tinta.desktop/backups/`, pedido a
+   `GET /api/v1/releases/version/windows/<versión>`. Sin ese respaldo no
+   se ofrece instalar.
+3. **Avisar, nunca forzar.** Arriba aparece «Hay una versión nueva de
+   Tinta» con «Actualizar ahora» / «Más tarde» (4 h). Tinta se instala
+   para todos los usuarios de la PC, así que **Windows pide permiso en
+   cada actualización**: alguien tiene que dar «Sí». Por eso no hay
+   instalación nocturna ni al cerrar.
+4. **Instalar.** Apaga el sidecar, copia `tinta.db` (+ `-wal`/`-shm`) a
+   `backups/db-antes-de-actualizar/`, deja la versión nueva «a prueba»
+   (`update-pending.json`) y lanza el instalador.
+5. **Prueba.** La versión nueva queda confirmada cuando el sidecar
+   arranca (migraciones incluidas) y aguanta 15 s. Si el sidecar se rinde,
+   o si dos arranques seguidos no llegan a confirmarse, se hace la vuelta
+   atrás (en el tercero).
+6. **Vuelta atrás.** Restaura la copia de la base, reinstala la versión
+   anterior desde el respaldo (otra vez «Sí» de Windows), marca la versión
+   fallida para no ofrecerla de nuevo (`update-skip.json`) y avisa al
+   operador. Si no hay instalador de respaldo o Windows no da permiso,
+   avisa que llamen a soporte.
+
+Pendiente de validar en Windows real (gym piloto): instalador `/UPDATE`
+hacia una versión anterior y el flujo de vuelta atrás completo.

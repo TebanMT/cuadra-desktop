@@ -41,5 +41,11 @@ log = "0.4"
 env_logger = "0.11"
 thiserror = "1"
 
+# Lanzar el instalador de respaldo (vuelta atrás) igual que el plugin
+# updater: ShellExecuteW, para que Windows pida el permiso de administrador.
+# Misma versión y features que tauri-plugin-updater → no compila nada nuevo.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }
+
 [features]
 custom-protocol = ["tauri/custom-protocol"]

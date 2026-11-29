@@ -12,6 +12,7 @@ import { SettingsBackLink } from "@/components/settings/SettingsBackLink";
 import { Loader2, RefreshCw, Info } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useUpdater } from "@/hooks/useUpdater";
+import { updater as t } from "@/strings/updater";
 
 function formatDate(d: Date | null): string {
   if (!d) return "—";
@@ -55,9 +56,11 @@ export default function AboutTintaPage() {
           <div>
             <div className="text-muted-foreground">Estado</div>
             <div className="mt-0.5">
-              {updater.available
-                ? `Hay una actualización lista (${updater.available.version}).`
-                : "Estás en la última versión."}
+              {!updater.available
+                ? t.about.statusUpToDate
+                : updater.ready
+                  ? t.about.statusReady(updater.available.version)
+                  : t.about.statusPreparing(updater.available.version)}
             </div>
           </div>
         </div>
@@ -76,7 +79,7 @@ export default function AboutTintaPage() {
             variant="outline"
             disabled={updater.checking}
             onClick={() => {
-              void updater.triggerCheck();
+              void updater.triggerCheck().catch(() => undefined);
             }}
           >
             {updater.checking ? (
@@ -88,7 +91,7 @@ export default function AboutTintaPage() {
           </Button>
           {updater.available && (
             <Button
-              disabled={updater.installing}
+              disabled={updater.installing || !updater.ready}
               onClick={() => {
                 void updater.installNow();
               }}
@@ -96,21 +99,16 @@ export default function AboutTintaPage() {
               {updater.installing ? (
                 <Loader2 className="h-4 w-4 mr-2 animate-spin" />
               ) : null}
-              {updater.installing ? "Instalando…" : "Instalar ahora"}
+              {updater.installing ? "Instalando…" : updater.ready ? "Instalar ahora" : "Preparando…"}
             </Button>
           )}
         </div>
       </section>
 
       <section className="text-xs text-muted-foreground space-y-1">
-        <p>
-          Tinta se actualiza sola en segundo plano. La próxima vez que cierres y
-          vuelvas a abrir el programa, se instala lo nuevo.
-        </p>
-        <p>
-          Si algo no funciona después de una actualización, Tinta vuelve sola a
-          la versión anterior. No tienes que hacer nada.
-        </p>
+        {t.about.footer.map((line) => (
+          <p key={line}>{line}</p>
+        ))}
       </section>
     </PageContainer>
   );
