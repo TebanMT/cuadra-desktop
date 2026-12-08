@@ -197,7 +197,10 @@ function calcTotal(
 
 export function MemberForm({ mode, initial, memberId, submitting, onSubmit, onCancel, serverError }: Props) {
   const canWrite = useCanWrite();
-  const [values, setValues] = useState<MemberFormValues>({ ...emptyValues, ...initial });
+  // start_date se recalcula al montar: emptyValues vive a nivel de módulo y
+  // la app de recepción queda abierta días — el todayIso() congelado del load
+  // fechaba altas (y su primer pago) con el día en que se abrió la app.
+  const [values, setValues] = useState<MemberFormValues>(() => ({ ...emptyValues, start_date: todayIso(), ...initial }));
   // Promo opcional al primer pago. Sólo se activa cuando charge_first_payment
   // está prendido. Para companion_memberships abrimos selector en cascada.
   const [promo, setPromo] = useState<Promotion | null>(null);
