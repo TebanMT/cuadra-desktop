@@ -5,6 +5,7 @@ import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { renderWithProviders } from "@/test/utils";
+import { todayIso } from "@/lib/dates";
 import { MemberForm } from "../MemberForm";
 
 vi.mock("@/lib/api", async () => {
@@ -123,6 +124,28 @@ describe("MemberForm", () => {
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(onSubmit.mock.calls[0][0].values.phone).toBe("");
   });
+  it("recalcula el inicio del plan al montar, no al cargar el módulo (app abierta varios días)", async () => {
+    // La recepción deja la app abierta días: el módulo se cargó "ayer" (el
+    // import de este archivo) y el alta ocurre "mañana" (Date fakeado). El
+    // default de start_date debe ser el día del alta, no el del load.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(Date.now() + 24 * 3600 * 1000));
+    try {
+      const user = userEvent.setup();
+      const onSubmit = vi.fn();
+      renderCreateForm(onSubmit);
+
+      await user.type(screen.getByLabelText(/nombre completo/i), "Juan Pérez");
+      await user.click(screen.getByLabelText(/sin teléfono/i));
+      await user.click(screen.getByRole("button", { name: /inscribir y cobrar/i }));
+
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+      expect(onSubmit.mock.calls[0][0].values.start_date).toBe(todayIso());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("declares the charge and blocks both click and form submit in read-only", async () => {
     useAuthStore.setState({ readOnly: true });
     const onSubmit = vi.fn();
